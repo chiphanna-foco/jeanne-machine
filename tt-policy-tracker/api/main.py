@@ -3735,3 +3735,129 @@ async def _run_draft_generation(min_impact: str, max_drafts: int):
         "last_run": datetime.utcnow().isoformat(),
         "last_result": results,
     }
+
+
+@app.get("/admin/wp-mcp-probe")
+async def admin_wp_mcp_probe(
+    token: str | None = Query(default=None),
+    schemas: bool = Query(default=True),
+):
+    """READ-ONLY look at the TurboTenant WordPress MCP (WP_MCP_URL / WP_MCP_TOKEN).
+
+    Runs the MCP handshake and lists tools, resources and prompts with their
+    descriptions, input schemas and annotations. It NEVER calls a tool
+    (no tools/call), so it cannot create, edit or publish anything.
+
+    Usage: /admin/wp-mcp-probe?token=YOUR_TOKEN
+    """
+    if not _check_admin_token(token):
+        return JSONResponse(status_code=403, content={"error": "Invalid admin token"})
+
+    import json as _json
+
+    import httpx
+
+    url = settings.wp_mcp_url
+    secret = settings.wp_mcp_token
+    out: dict = {"url": url, "token_set": bool(secret)}
+    if not url or not secret:
+        out["error"] = "WP_MCP_URL and/or WP_MCP_TOKEN not set on this service"
+        return out
+
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+
+    def _scrub(text: str) -> str:
+        return text.replace(secret, "[REDACTED]") if secret else text
+
+    def _parse(r: httpx.Response):
+        body = r.text
+        if "text/event-stream" in r.headers.get("content-type", ""):
+            msgs = []
+            for line in body.splitlines():
+                if line.startswith("data:"):
+                    try:
+                        msgs.append(_json.loads(line[5:].strip()))
+                    except ValueError:
+                        pass
+            return msgs[-1] if msgs else {"raw": _scrub(body[:500])}
+        try:
+            return r.json()
+        except ValueError:
+            return {"raw": _scrub(body[:500])}
+
+    # Only these read-only methods are ever sent. tools/call is deliberately absent.
+    allowed = {"initialize", "notifications/initialized", "tools/list", "resources/list",
+               "resources/templates/list", "prompts/list"}
+    req_id = 0
+
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
+
+        async def rpc(method: str, params: dict | None = None, notify: bool = False):
+            nonlocal req_id
+            assert method in allowed, method
+            msg: dict = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                msg["params"] = params
+            if not notify:
+                req_id += 1
+                msg["id"] = req_id
+            r = await client.post(url, headers=headers, json=msg)
+            return r, (None if notify else _parse(r))
+
+        r, init = await rpc("initialize", {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "jeanne-machine-probe", "version": "1"},
+        })
+        out["initialize_status"] = r.status_code
+        sid = r.headers.get("mcp-session-id")
+        if sid:
+            headers["Mcp-Session-Id"] = sid
+        if r.status_code >= 400 or not isinstance(init, dict) or "result" not in init:
+            out["initialize_error"] = init
+            return out
+        res = init["result"]
+        out["server_info"] = res.get("serverInfo")
+        out["protocol_version"] = res.get("protocolVersion")
+        out["capabilities"] = res.get("capabilities")
+        out["instructions"] = res.get("instructions")
+        await rpc("notifications/initialized", notify=True)
+
+        tools: list = []
+        cursor = None
+        for _ in range(10):
+            r, resp = await rpc("tools/list", {"cursor": cursor} if cursor else {})
+            if not isinstance(resp, dict) or "result" not in resp:
+                out["tools_list_error"] = {"status": r.status_code, "body": resp}
+                break
+            tools.extend(resp["result"].get("tools", []))
+            cursor = resp["result"].get("nextCursor")
+            if not cursor:
+                break
+        out["tool_count"] = len(tools)
+        out["tool_names"] = [t.get("name") for t in tools]
+        out["tools"] = [
+            {
+                "name": t.get("name"),
+                "title": t.get("title"),
+                "description": t.get("description"),
+                "annotations": t.get("annotations"),
+                **({"inputSchema": t.get("inputSchema")} if schemas else {}),
+            }
+            for t in tools
+        ]
+
+        for method, key in (("resources/list", "resources"),
+                            ("resources/templates/list", "resourceTemplates"),
+                            ("prompts/list", "prompts")):
+            try:
+                r, resp = await rpc(method, {})
+                out[key] = resp.get("result", {}).get(key) if isinstance(resp, dict) and "result" in resp else {"status": r.status_code, "body": resp}
+            except Exception as e:  # noqa: BLE001
+                out[key] = f"{type(e).__name__}: {str(e)[:200]}"
+
+    return _json.loads(_scrub(_json.dumps(out, default=str)))
