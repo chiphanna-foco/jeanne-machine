@@ -3757,9 +3757,24 @@ async def admin_wp_mcp_probe(
 
     import httpx
 
-    url = settings.wp_mcp_url
-    secret = settings.wp_mcp_token
-    out: dict = {"url": url, "token_set": bool(secret)}
+    import re as _re
+
+    url = (settings.wp_mcp_url or "").strip()
+    raw = settings.wp_mcp_token or ""
+    # Shape of the token, never its value: helps spot paste mistakes.
+    shape = {
+        "length": len(raw),
+        "has_outer_whitespace": raw != raw.strip(),
+        "has_quotes": raw.strip()[:1] in "\"'" or raw.strip()[-1:] in "\"'",
+        "starts_with_bearer": raw.strip().lower().startswith("bearer"),
+        "has_inner_space_or_newline": bool(_re.search(r"\s", raw.strip())),
+        "charset": "".join(sorted({("a" if c.isalpha() else "9" if c.isdigit() else c) for c in raw.strip()}))[:20],
+    }
+    secret = raw.strip().strip("\"'").strip()
+    if secret.lower().startswith("bearer "):
+        secret = secret[7:].strip()
+    shape["normalized_length"] = len(secret)
+    out: dict = {"url": url, "token_set": bool(secret), "token_shape": shape}
     if not url or not secret:
         out["error"] = "WP_MCP_URL and/or WP_MCP_TOKEN not set on this service"
         return out
