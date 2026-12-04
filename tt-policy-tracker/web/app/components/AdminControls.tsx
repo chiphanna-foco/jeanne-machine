@@ -202,6 +202,14 @@ const ACTIONS: Action[] = [
     view: true,
   },
   {
+    key: "wp-mcp-probe",
+    label: "Check WordPress MCP",
+    description: "Read-only: lists the tools the TurboTenant WordPress MCP offers and their settings. Never calls a tool, so it can't create, edit or publish anything.",
+    path: "/admin/wp-mcp-probe",
+    icon: "🧩",
+    view: true,
+  },
+  {
     key: "reenrich",
     label: "Re-run Dropped Docs",
     description: "Re-enrich docs a run dropped as unparseable (paste the ids from the red run alert). Shows relevant / irrelevant / why it failed again.",

@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     # them. Flip to true only if same-day urgent pings are wanted again.
     slack_realtime_alerts: bool = False
 
+    # TurboTenant WordPress MCP (dev team's tt-wp-mcp plugin). Used ONLY to
+    # stage proposed page fixes as drafts for human review. Never publish.
+    wp_mcp_url: str = ""
+    wp_mcp_token: str = ""
+
     # CourtListener — free API token from courtlistener.com
     courtlistener_api_token: str = ""
 
