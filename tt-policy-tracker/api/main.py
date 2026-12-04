@@ -3768,6 +3768,8 @@ async def admin_wp_mcp_probe(
         "Authorization": f"Bearer {secret}",
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
+        # turbotenant.com's nginx blocks the default "python-httpx" agent.
+        "User-Agent": "jeanne-machine/1.0 (+https://jeanne-machine.vercel.app)",
     }
 
     def _scrub(text: str) -> str:
