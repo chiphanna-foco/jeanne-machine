@@ -3878,3 +3878,54 @@ async def admin_wp_mcp_probe(
                 out[key] = f"{type(e).__name__}: {str(e)[:200]}"
 
     return _json.loads(_scrub(_json.dumps(out, default=str)))
+
+
+# ---------------------------------------------------------------------------
+# Page fix -> WordPress DRAFT COPY (never published; guard in wordpress/wp_mcp.py)
+# ---------------------------------------------------------------------------
+_page_fix_last: dict = {"running": False, "report": None}
+
+
+@app.get("/admin/page-fix-draft")
+async def admin_page_fix_draft(
+    url: str = Query(..., description="Page URL or path on turbotenant.com"),
+    issue: str = Query(..., description="What the new law made wrong or missing"),
+    bill: str = Query(..., description="e.g. 'OR SB 1523 (2026)'"),
+    source_url: str = Query(..., description="Official bill/law link"),
+    section: str = Query(default=""),
+    create_copy: bool = Query(default=False, description="false = proposal only, writes nothing"),
+    token: str | None = Query(default=None),
+):
+    """Propose replacement text for one flagged page section, and (create_copy=true)
+    put it on a DRAFT COPY of the page in WordPress. The live page is never
+    changed and nothing is ever published. Runs in the background (Opus can take
+    minutes); read the result at /admin/page-fix-draft/result.
+    """
+    if not _check_admin_token(token):
+        return JSONResponse(status_code=403, content={"error": "Invalid admin token"})
+    if _page_fix_last["running"]:
+        return {"status": "busy", "message": "A page fix draft is already running."}
+
+    async def _run():
+        from wordpress.page_fix_drafter import draft_page_fix, review_alert
+
+        _page_fix_last["running"] = True
+        try:
+            report = await draft_page_fix(url, issue, bill, source_url, section, create_copy)
+            if report.get("applied"):
+                report["review_alert"] = review_alert(report)
+        except Exception as e:  # noqa: BLE001
+            report = {"result": f"crashed: {type(e).__name__}: {str(e)[:300]}"}
+        _page_fix_last.update(running=False, report=report)
+
+    asyncio.create_task(_run())
+    return {"status": "started", "create_copy": create_copy,
+            "message": "Read the result at /admin/page-fix-draft/result in a few minutes."}
+
+
+@app.get("/admin/page-fix-draft/result")
+async def admin_page_fix_draft_result(token: str | None = Query(default=None)):
+    """Last page-fix draft run: proposal, validation, draft copy links, alert text."""
+    if not _check_admin_token(token):
+        return JSONResponse(status_code=403, content={"error": "Invalid admin token"})
+    return _page_fix_last
