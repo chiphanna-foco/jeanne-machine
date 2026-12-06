@@ -210,6 +210,14 @@ const ACTIONS: Action[] = [
     view: true,
   },
   {
+    key: "page-fix-draft-result",
+    label: "Last Page Fix Draft",
+    description: "Result of the last page-fix draft: proposed before/after text, checks, and the link to the WordPress draft copy (never published).",
+    path: "/admin/page-fix-draft/result",
+    icon: "📝",
+    view: true,
+  },
+  {
     key: "reenrich",
     label: "Re-run Dropped Docs",
     description: "Re-enrich docs a run dropped as unparseable (paste the ids from the red run alert). Shows relevant / irrelevant / why it failed again.",
