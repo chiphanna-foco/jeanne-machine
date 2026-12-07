@@ -8,7 +8,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import case, create_engine, func, select, text
@@ -3929,3 +3929,89 @@ async def admin_page_fix_draft_result(token: str | None = Query(default=None)):
     if not _check_admin_token(token):
         return JSONResponse(status_code=403, content={"error": "Invalid admin token"})
     return _page_fix_last
+
+
+# Page fix drafts for the weekly site law check routine (X-Jeanne-Key).
+# The key is checked strictly here even while JEANNE_API_KEY_MODE=warn,
+# because this path writes (draft copies only) to turbotenant.com.
+_page_fix_jobs: dict[str, dict] = {}
+_PAGE_FIX_MAX = 5
+
+
+def _page_fix_summary(report: dict) -> dict:
+    copy = report.get("copy") or {}
+    see = copy.get("see_it") or {}
+    open_ = see.get("open") if isinstance(see.get("open"), dict) else {}
+    proposal = report.get("proposal") or {}
+    return {
+        "url": report.get("url"),
+        "bill": report.get("bill"),
+        "result": report.get("result"),
+        "draft_created": bool(report.get("applied")),
+        "preview_url": open_.get("url"),
+        "edit_url": copy.get("edit_link"),
+        "copy_status": copy.get("status"),
+        "changes": [{"section": a["section"], "before": a["before"], "after": a["after"]}
+                    for a in report.get("applied", [])]
+                   or [{"section": e.get("section"), "before": e.get("find"), "after": e.get("replace")}
+                       for e in proposal.get("edits", [])],
+        "needs_human_check": proposal.get("needs_human_check", []),
+        "validation_problems": report.get("validation_problems", []),
+        "tool_error": report.get("tool_error"),
+    }
+
+
+@app.post("/api/page-fix-drafts")
+async def api_page_fix_drafts(request: Request):
+    """Start draft copies for up to 5 page fixes. Body:
+    {"fixes": [{"url", "issue", "bill", "source_url", "section"?}], "create_copy": true}
+    Returns a job_id; poll GET /api/page-fix-drafts/{job_id}. Never publishes."""
+    from api.routes_items_drafts import API_KEY_HEADER, _configured_key, _key_matches
+
+    expected = _configured_key()
+    if not expected or not _key_matches(request.headers.get(API_KEY_HEADER), expected):
+        return JSONResponse(status_code=401, content={"error": "missing or invalid API key"})
+    body = await request.json()
+    fixes = body.get("fixes") or []
+    create_copy = bool(body.get("create_copy", True))
+    if not fixes or len(fixes) > _PAGE_FIX_MAX:
+        return JSONResponse(status_code=400, content={"error": f"send 1-{_PAGE_FIX_MAX} fixes"})
+    for f in fixes:
+        missing = [k for k in ("url", "issue", "bill", "source_url") if not f.get(k)]
+        if missing:
+            return JSONResponse(status_code=400, content={"error": f"fix missing {missing}"})
+    if any(j["running"] for j in _page_fix_jobs.values()):
+        return JSONResponse(status_code=409, content={"error": "a page fix job is already running"})
+
+    import uuid
+
+    job_id = uuid.uuid4().hex[:12]
+    job = {"running": True, "started": datetime.utcnow().isoformat(), "create_copy": create_copy,
+           "total": len(fixes), "done": 0, "results": []}
+    _page_fix_jobs[job_id] = job
+
+    async def _run():
+        from wordpress.page_fix_drafter import draft_page_fix
+
+        for f in fixes:
+            try:
+                rep = await draft_page_fix(f["url"], f["issue"], f["bill"], f["source_url"],
+                                           f.get("section", ""), create_copy)
+            except Exception as e:  # noqa: BLE001
+                rep = {"url": f["url"], "bill": f["bill"],
+                       "result": f"crashed: {type(e).__name__}: {str(e)[:300]}"}
+            job["results"].append(_page_fix_summary(rep))
+            job["done"] += 1
+        job["running"] = False
+        job["finished"] = datetime.utcnow().isoformat()
+
+    asyncio.create_task(_run())
+    return {"job_id": job_id, "status": "started", "total": len(fixes)}
+
+
+@app.get("/api/page-fix-drafts/{job_id}")
+async def api_page_fix_drafts_status(job_id: str):
+    job = _page_fix_jobs.get(job_id)
+    if not job:
+        return JSONResponse(status_code=404, content={"error": "unknown job (the server may have restarted)"})
+    return job

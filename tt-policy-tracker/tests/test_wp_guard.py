@@ -57,3 +57,15 @@ def test_validate_edits():
     page = {"post": {"content": "<li>Grace period: 4 days.</li>"}}
     assert validate_edits(page, [{"find": "<li>Grace period: 4 days.</li>", "replace": "x"}]) == []
     assert validate_edits(page, [{"find": "not there at all", "replace": "x"}])
+
+
+def test_page_fix_summary_uses_applied_or_proposal():
+    from api.main import _page_fix_summary
+
+    rep = {"url": "/x/", "bill": "B", "result": "ok",
+           "proposal": {"edits": [{"section": "S", "find": "a", "replace": "b"}], "needs_human_check": ["c"]},
+           "copy": {"edit_link": "E", "status": "draft", "see_it": {"open": {"url": "P"}}},
+           "applied": [{"section": "S", "before": "a", "after": "b"}]}
+    s = _page_fix_summary(rep)
+    assert s["draft_created"] and s["preview_url"] == "P" and s["edit_url"] == "E"
+    assert s["changes"] == [{"section": "S", "before": "a", "after": "b"}]
