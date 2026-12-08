@@ -190,6 +190,11 @@ async def draft_page_fix(url: str, issue: str, bill: str, source_url: str,
                 report["result"] = "stopped: validation failed" if problems else "proposal only (nothing written)"
                 return report
 
+            # Dry-run every edit on the original first (writes nothing), so an
+            # edit WordPress can't apply never leaves an empty draft copy behind.
+            for e in edits:
+                await wp.dry_run_replace_on_original(post["id"], post.get("version"), e["find"], e["replace"])
+
             title = f"[DRAFT law fix {bill}] {post.get('title') if isinstance(post.get('title'), str) else url}"
             dup = await wp.duplicate_as_draft(post["id"], title[:180])
             copy_id = dup["_copy_id"]

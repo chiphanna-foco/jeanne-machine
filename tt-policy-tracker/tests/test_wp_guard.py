@@ -69,3 +69,10 @@ def test_page_fix_summary_uses_applied_or_proposal():
     s = _page_fix_summary(rep)
     assert s["draft_created"] and s["preview_url"] == "P" and s["edit_url"] == "E"
     assert s["changes"] == [{"section": "S", "before": "a", "after": "b"}]
+
+
+def test_dry_run_on_original_is_always_dry(wp):
+    asyncio.run(wp.dry_run_replace_on_original(5, "v", "a", "b"))
+    tool, args = wp.calls[-1]
+    assert tool == "replace-in-post" and args["dry_run"] is True and args["id"] == 5
+    assert "confirm_token" not in args
