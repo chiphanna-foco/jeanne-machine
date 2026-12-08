@@ -152,6 +152,14 @@ class WordPressMCP:
             out["_copy_id"] = int(copy_id)
         return out
 
+    async def dry_run_replace_on_original(self, post_id: int, version: str, find: str,
+                                          replace: str) -> dict:
+        """Dry run ONLY (nothing is written): checks the text matches before we
+        make a copy, so a failed edit never leaves an empty draft copy behind."""
+        args = {"id": int(post_id), "version": version, "find": find, "replace": replace,
+                "site": SITE, "dry_run": True}
+        return await self._call("replace-in-post", args)
+
     async def replace_in_copy(self, copy_id: int, version: str, find: str, replace: str,
                               dry_run: bool = False) -> dict:
         if int(copy_id) not in self.copies:

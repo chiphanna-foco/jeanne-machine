@@ -102,13 +102,20 @@ async def read_page(wp: WordPressMCP, url: str) -> dict:
     return page
 
 
-async def propose_edits(page: dict, issue: str, bill: str, source_url: str, section: str) -> dict:
+async def propose_edits(page: dict, issue: str, bill: str, source_url: str, section: str,
+                        retry_note: str = "") -> dict:
     page_json = json.dumps(page, ensure_ascii=False)[:MAX_PAGE_CHARS]
     prompt = (
         f"FLAGGED SECTION: {section or '(see problem)'}\n\n"
         f"PROBLEM:\n{issue}\n\nBILL: {bill}\nOFFICIAL SOURCE: {source_url}\n\n"
         f"PAGE (stored JSON):\n{page_json}"
     )
+    if retry_note:
+        prompt += (
+            "\n\nYOUR PREVIOUS ANSWER FAILED THESE CHECKS:\n" + retry_note +
+            "\nCopy each \"find\" character for character from one string value in the page JSON "
+            "above (do not add or guess HTML tags). Use a shorter plain-text span if needed."
+        )
     return await create_json(
         f"page fix {bill}",
         schema=SCHEMA,
@@ -136,7 +143,10 @@ def validate_edits(page: dict, edits: list[dict]) -> list[str]:
         n = _count(texts, f)
         if n == 0:
             problems.append(f"edit {i}: find text not on the page")
-        elif n > 2:  # same text in content and in rows/elementor is expected once each
+        elif n > (4 if len(f) >= 40 else 2):
+            # The same sentence is stored in rows, rendered content and FAQ
+            # schema; replace-in-post changes every copy, which is what we want.
+            # A short find that repeats is too vague.
             problems.append(f"edit {i}: find text appears {n} times; not specific enough")
         if f == r:
             problems.append(f"edit {i}: replace equals find")
@@ -168,10 +178,22 @@ async def draft_page_fix(url: str, issue: str, bill: str, source_url: str,
             edits = proposal.get("edits", [])
             report["proposal"] = proposal
             problems = validate_edits(page, edits)
+            if problems:  # one retry, telling the model what failed
+                report["first_try_problems"] = problems
+                proposal = await propose_edits(page, issue, bill, source_url, section,
+                                               retry_note="\n".join(problems))
+                edits = proposal.get("edits", [])
+                report["proposal"] = proposal
+                problems = validate_edits(page, edits)
             report["validation_problems"] = problems
             if problems or not create_copy:
                 report["result"] = "stopped: validation failed" if problems else "proposal only (nothing written)"
                 return report
+
+            # Dry-run every edit on the original first (writes nothing), so an
+            # edit WordPress can't apply never leaves an empty draft copy behind.
+            for e in edits:
+                await wp.dry_run_replace_on_original(post["id"], post.get("version"), e["find"], e["replace"])
 
             title = f"[DRAFT law fix {bill}] {post.get('title') if isinstance(post.get('title'), str) else url}"
             dup = await wp.duplicate_as_draft(post["id"], title[:180])
