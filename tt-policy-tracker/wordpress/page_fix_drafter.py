@@ -141,8 +141,11 @@ def validate_edits(page: dict, edits: list[dict]) -> list[str]:
         if len(r) > MAX_REPLACE:
             problems.append(f"edit {i}: replace is {len(r)} chars (max {MAX_REPLACE})")
         n = _count(texts, f)
-        if n == 0:
+        if n == 0 and len(f) < 30:
             problems.append(f"edit {i}: find text not on the page")
+        # n == 0 for a longer find is left to the dry run on the original:
+        # get-post can return long fields shortened, so the server's own match
+        # is the real test.
         elif n > (4 if len(f) >= 40 else 2):
             # The same sentence is stored in rows, rendered content and FAQ
             # schema; replace-in-post changes every copy, which is what we want.
@@ -192,8 +195,13 @@ async def draft_page_fix(url: str, issue: str, bill: str, source_url: str,
 
             # Dry-run every edit on the original first (writes nothing), so an
             # edit WordPress can't apply never leaves an empty draft copy behind.
-            for e in edits:
-                await wp.dry_run_replace_on_original(post["id"], post.get("version"), e["find"], e["replace"])
+            for i, e in enumerate(edits, 1):
+                dry = await wp.dry_run_replace_on_original(post["id"], post.get("version"), e["find"], e["replace"])
+                n = dry.get("replacements") if isinstance(dry, dict) else None
+                if not isinstance(n, int) or not (1 <= n <= 4):
+                    report["validation_problems"] = [f"edit {i}: dry run on the live page found {n} matches"]
+                    report["result"] = "stopped: validation failed"
+                    return report
 
             title = f"[DRAFT law fix {bill}] {post.get('title') if isinstance(post.get('title'), str) else url}"
             dup = await wp.duplicate_as_draft(post["id"], title[:180])
