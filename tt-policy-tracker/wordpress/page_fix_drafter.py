@@ -102,13 +102,20 @@ async def read_page(wp: WordPressMCP, url: str) -> dict:
     return page
 
 
-async def propose_edits(page: dict, issue: str, bill: str, source_url: str, section: str) -> dict:
+async def propose_edits(page: dict, issue: str, bill: str, source_url: str, section: str,
+                        retry_note: str = "") -> dict:
     page_json = json.dumps(page, ensure_ascii=False)[:MAX_PAGE_CHARS]
     prompt = (
         f"FLAGGED SECTION: {section or '(see problem)'}\n\n"
         f"PROBLEM:\n{issue}\n\nBILL: {bill}\nOFFICIAL SOURCE: {source_url}\n\n"
         f"PAGE (stored JSON):\n{page_json}"
     )
+    if retry_note:
+        prompt += (
+            "\n\nYOUR PREVIOUS ANSWER FAILED THESE CHECKS:\n" + retry_note +
+            "\nCopy each \"find\" character for character from one string value in the page JSON "
+            "above (do not add or guess HTML tags). Use a shorter plain-text span if needed."
+        )
     return await create_json(
         f"page fix {bill}",
         schema=SCHEMA,
@@ -171,6 +178,13 @@ async def draft_page_fix(url: str, issue: str, bill: str, source_url: str,
             edits = proposal.get("edits", [])
             report["proposal"] = proposal
             problems = validate_edits(page, edits)
+            if problems:  # one retry, telling the model what failed
+                report["first_try_problems"] = problems
+                proposal = await propose_edits(page, issue, bill, source_url, section,
+                                               retry_note="\n".join(problems))
+                edits = proposal.get("edits", [])
+                report["proposal"] = proposal
+                problems = validate_edits(page, edits)
             report["validation_problems"] = problems
             if problems or not create_copy:
                 report["result"] = "stopped: validation failed" if problems else "proposal only (nothing written)"
