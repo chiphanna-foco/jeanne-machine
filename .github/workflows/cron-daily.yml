@@ -27,8 +27,9 @@ jobs:
   trigger:
     runs-on: ubuntu-latest
     # The run takes tens of minutes (OpenStates is paced at 8 s per request,
-    # then up to 300 docs are enriched). Verify waits up to 150 minutes.
-    timeout-minutes: 170
+    # then up to 300 docs are enriched). Verify waits up to 150 minutes per
+    # attempt, and starts the run once more if a redeploy wiped it mid-run.
+    timeout-minutes: 330
     steps:
       - name: Hit /admin/cron-daily
         env:

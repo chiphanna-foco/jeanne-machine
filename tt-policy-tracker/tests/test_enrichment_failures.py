@@ -370,7 +370,38 @@ def test_verify_fails_when_record_belongs_to_another_run():
     verify = _load_verify()
     status = {"last_by_kind": {"daily": {"run_token": "OTHER", "running": False}}}
     result, error = verify.wait_for_run(lambda: status, "T", sleep=lambda s: None)
-    assert result is None and "restarted" in error
+    assert result is None and "another run" in error
+    # Another run's record is not a restart, so it is never re-triggered.
+    result, error = verify.run_with_restarts(
+        lambda: status, lambda: pytest.fail("must not re-trigger"), "T", sleep=lambda s: None
+    )
+    assert "another run" in error
+
+
+def test_verify_restarts_a_run_a_redeploy_wiped():
+    verify = _load_verify()
+    responses = iter([
+        {"last_by_kind": {}},  # API restarted: in-memory record gone
+        {"last_by_kind": {"daily": {"run_token": "T2", "running": True}}},
+        {"last_by_kind": {"daily": {"run_token": "T2", "running": False, "result": GOOD}}},
+    ])
+    triggers = iter([OSError("still deploying"), "T2"])
+
+    def trigger():
+        nxt = next(triggers)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    result, error = verify.run_with_restarts(lambda: next(responses), trigger, "T", sleep=lambda s: None)
+    assert error == "" and result == GOOD
+
+
+def test_verify_goes_red_after_a_second_restart():
+    verify = _load_verify()
+    status = {"last_by_kind": {}}
+    result, error = verify.run_with_restarts(lambda: status, lambda: "T2", "T", sleep=lambda s: None)
+    assert result is None and error.startswith(verify.RESTARTED)
 
 
 def test_verify_times_out():
