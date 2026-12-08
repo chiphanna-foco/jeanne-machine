@@ -136,7 +136,10 @@ def validate_edits(page: dict, edits: list[dict]) -> list[str]:
         n = _count(texts, f)
         if n == 0:
             problems.append(f"edit {i}: find text not on the page")
-        elif n > 2:  # same text in content and in rows/elementor is expected once each
+        elif n > (4 if len(f) >= 40 else 2):
+            # The same sentence is stored in rows, rendered content and FAQ
+            # schema; replace-in-post changes every copy, which is what we want.
+            # A short find that repeats is too vague.
             problems.append(f"edit {i}: find text appears {n} times; not specific enough")
         if f == r:
             problems.append(f"edit {i}: replace equals find")
