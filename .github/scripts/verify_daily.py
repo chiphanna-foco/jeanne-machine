@@ -27,6 +27,11 @@ MAX_READ_FAILURES = 5
 # Docs left queued after unparseable output, in one run, that still turn it
 # red: one or two is a one-off the next run retries; this many is a pattern.
 MAX_PARSE_RETRIES = 5
+# A redeploy restarts the API and wipes its in-memory run record (and the run).
+# Unenriched docs stay queued, so starting the run again is safe: do it this
+# many times before going red. Each restart is printed as a warning.
+MAX_RESTARTS = 1
+TRIGGER_ATTEMPTS = 10  # the API can take a few minutes to come back up
 COUNT_KEYS = (
     "ingested", "queued", "processed", "relevant", "irrelevant",
     "api_errors", "parse_errors", "parse_retries", "api_stop_reason", "stopped_for_time",
@@ -79,8 +84,15 @@ def find_record(status: dict, run_token: str) -> dict | None:
     return None
 
 
+RESTARTED = "restarted"
+
+
 def wait_for_run(fetch, run_token: str, sleep=time.sleep, clock=time.monotonic) -> tuple[dict | None, str]:
-    """Poll until this run's record is finished. Returns (result, error)."""
+    """Poll until this run's record is finished. Returns (result, error).
+
+    error starts with RESTARTED when the daily record is gone entirely, which
+    only happens when the API process restarted (the record is in memory).
+    """
     deadline = clock() + TIMEOUT_MINUTES * 60
     read_failures = 0
     while True:
@@ -98,11 +110,40 @@ def wait_for_run(fetch, run_token: str, sleep=time.sleep, clock=time.monotonic) 
         if rec is None:
             # cron-daily writes the record before it returns, so a missing
             # record means the API restarted (redeploy) and lost the run.
-            return None, f"no record for daily run {run_token}; the API probably restarted mid-run"
+            if not (status.get("last_by_kind") or {}).get("daily"):
+                return None, f"{RESTARTED}: no record for daily run {run_token}; the API restarted mid-run (redeploy?)"
+            return None, f"daily record belongs to another run, not {run_token}; a second daily run started over this one"
         if not rec.get("running"):
             return rec.get("result") or {}, ""
         if clock() >= deadline:
             return None, f"daily run {run_token} still running after {TIMEOUT_MINUTES} minutes"
+
+
+def run_with_restarts(fetch, trigger, run_token: str, sleep=time.sleep, clock=time.monotonic) -> tuple[dict | None, str]:
+    """wait_for_run, starting the run again (up to MAX_RESTARTS) when a
+    redeploy wiped it. trigger() hits /admin/cron-daily and returns the new
+    run_token; it is retried while the API is still coming back up."""
+    restarts = 0
+    while True:
+        result, error = wait_for_run(fetch, run_token, sleep=sleep, clock=clock)
+        if not error.startswith(RESTARTED) or restarts >= MAX_RESTARTS:
+            return result, error
+        restarts += 1
+        print(f"::warning::{error}. Starting the daily run again (restart {restarts} of {MAX_RESTARTS}).")
+        new_token = None
+        for attempt in range(1, TRIGGER_ATTEMPTS + 1):
+            try:
+                new_token = trigger()
+            except (urllib.error.URLError, OSError, ValueError):
+                new_token = None
+            if new_token:
+                break
+            print(f"cron-daily re-trigger failed (attempt {attempt} of {TRIGGER_ATTEMPTS})")
+            sleep(POLL_SECONDS)
+        if not new_token:
+            return None, f"{error}; re-triggering /admin/cron-daily failed {TRIGGER_ATTEMPTS} times"
+        print(f"restarted as daily run {new_token}")
+        run_token = new_token
 
 
 def main() -> int:
@@ -112,13 +153,19 @@ def main() -> int:
         print("::error::cron-daily returned no run_token (is the deployed API older than this workflow?)")
         return 1
 
-    url = f"{os.environ['API_BASE_URL'].rstrip('/')}/admin/pipeline-status?token={os.environ['ADMIN_TOKEN']}"
+    base = os.environ["API_BASE_URL"].rstrip("/")
+    token = os.environ["ADMIN_TOKEN"]
+    url = f"{base}/admin/pipeline-status?token={token}"
 
     def fetch() -> dict:
         with urllib.request.urlopen(url, timeout=30) as resp:
             return json.load(resp)
 
-    result, error = wait_for_run(fetch, run_token)
+    def trigger() -> str | None:
+        with urllib.request.urlopen(f"{base}/admin/cron-daily?token={token}", timeout=30) as resp:
+            return json.load(resp).get("run_token")
+
+    result, error = run_with_restarts(fetch, trigger, run_token)
     if error:
         print(f"::error::{error}")
         return 1
