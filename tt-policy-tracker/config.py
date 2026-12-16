@@ -156,6 +156,29 @@ class Settings(BaseSettings):
     # Admin token for triggering pipelines via the API (set a random string)
     admin_token: str = ""
 
+    # Lease-change approval in Slack (leases/slack_approval.py, docs/lease-approval.md).
+    # A dedicated Slack app ("Jeanne Machine"): bot token + signing secret.
+    slack_bot_token: str = ""
+    slack_signing_secret: str = ""
+    # Where real proposals are posted, and where test posts go (a channel or a
+    # user id, which means a DM from the bot). Test posts are refused in the
+    # live lease channel so a test can never ping Jeanne.
+    lease_slack_channel: str = "C0C7N48M0KE"  # #legal-lease-updates
+    lease_test_channel: str = ""
+    # Slack user ids whose click / ✅ / reply counts. Comma-separated. Empty = nobody.
+    lease_approver_ids: str = ""
+    # Where approved proposals become issues. Issue creation is a DRY RUN until
+    # LEASE_ISSUE_DRY_RUN=false: the thread says what would have been created.
+    lease_issue_repo: str = "turbotenant/main"
+    lease_issue_labels: str = "Leasing Team"
+    lease_issue_project: str = "turbotenant/22"  # org/number of the Projects board; "" = skip
+    lease_issue_dry_run: bool = True
+    # Fine-grained token: Issues read/write on lease_issue_repo (+ org Projects
+    # read/write for the board). Set from Chip's Mac only.
+    lease_github_token: str = ""
+    # Test proposals go to this repo instead, so a test never touches turbotenant/main.
+    lease_test_issue_repo: str = "chiphanna-foco/jeanne-machine"
+
     @property
     def async_database_url(self) -> str:
         return _normalize_database_url(self.database_url)

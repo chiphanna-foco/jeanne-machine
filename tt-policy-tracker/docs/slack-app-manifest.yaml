@@ -1,0 +1,34 @@
+# Slack app for lease-change approval. Create it at https://api.slack.com/apps
+# -> Create New App -> From a manifest -> TurboTenant workspace -> paste this.
+display_information:
+  name: Jeanne Machine
+  description: Posts proposed lease changes for legal approval and files the approved ones as GitHub issues.
+  background_color: "#1f3a5f"
+features:
+  bot_user:
+    display_name: Jeanne Machine
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - chat:write          # post proposals and thread replies, update them after approval
+      - reactions:read      # see the ✅ on a proposal
+      - channels:history    # read thread replies in public channels (#legal-lease-updates)
+      - groups:history      # same, if it's ever used in a private channel
+      - im:history          # read replies in the test DM
+      - im:write            # open the test DM
+      - users:read          # put the approver's name on the GitHub issue
+settings:
+  event_subscriptions:
+    request_url: https://jeanne-machine.up.railway.app/slack/events
+    bot_events:
+      - reaction_added
+      - message.channels
+      - message.groups
+      - message.im
+  interactivity:
+    is_enabled: true
+    request_url: https://jeanne-machine.up.railway.app/slack/interactions
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

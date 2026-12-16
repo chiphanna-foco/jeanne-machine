@@ -1,0 +1,71 @@
+# Lease-change approval in Slack
+
+Proposed lease changes are posted to Slack. When Jeanne approves one, Jeanne Machine
+creates the GitHub issue for the devs. Code: `leases/slack_approval.py`,
+`api/routes_lease_approval.py`. Slack app manifest: `docs/slack-app-manifest.yaml`.
+
+## What Jeanne sees
+
+One post per state batch in #legal-lease-updates: a short list of the changes, any
+questions for her, and two buttons. The full issue draft is the first reply in the
+post's thread.
+
+- **Approve**: the ✅ Approve button, a ✅ reaction on the post, or a thread reply
+  that is just "approved" (also "approve", "lgtm", "looks good", "ship it").
+- **Change or answer**: any other thread reply. Claude rewrites the draft with it and
+  posts version 2 in the same thread, with its own buttons. The old post is marked
+  replaced, and approving it does nothing.
+- Only users in `LEASE_APPROVER_IDS` count. Anyone else gets a private "only the lease
+  approvers can approve this" note.
+
+On approval the issue is created in `LEASE_ISSUE_REPO` (turbotenant/main) with the
+`Leasing Team` label, added to board 22, and the link is posted in the thread. The
+issue ends with "Approved by <name> in Slack (link) on <date>". It never gets
+`pending-jeanne-review`, since she has already approved it. Open questions left at
+approval are listed at the end of the issue.
+
+While `LEASE_ISSUE_DRY_RUN` is true (the default) nothing is created; the thread says
+what would have been. Test proposals always go to `LEASE_TEST_ISSUE_REPO`
+(chiphanna-foco/jeanne-machine) with the `lease-approval-test` label and no board.
+
+A click, a reaction and a reply together still make one issue: each step is an atomic
+status change on `lease_proposal`. If GitHub fails, the thread says so and the
+proposal stays open, so approving again retries.
+
+## Making a proposal
+
+`POST /api/lease-proposals` with header `X-Jeanne-Key`:
+
+```json
+{"state": "WA", "title": "Washington lease changes (Dec 2026)",
+ "summary": "- *Late Rent*: 5-day grace period\n- *NEW Flood disclosure*: leases from 1/1/2027",
+ "questions": ["Keep tenants' 30-day notice, or move to the 20 days the law allows?"],
+ "issue_body": "<the full issue, in the devs' format>",
+ "test": false}
+```
+
+One proposal per state, with every change for that state (Jeanne's rule). Questions
+go in the same proposal, not separate posts.
+
+## Settings (Railway, service heartfelt-fulfillment)
+
+| Variable | Secret | Value |
+|---|---|---|
+| `SLACK_BOT_TOKEN` | yes | Bot User OAuth Token (`xoxb-…`) from the Slack app |
+| `SLACK_SIGNING_SECRET` | yes | Signing Secret from the Slack app's Basic Information |
+| `LEASE_GITHUB_TOKEN` | yes | Fine-grained token, see below. Not needed for the dry-run test |
+| `LEASE_APPROVER_IDS` | no | Slack user ids, comma-separated. Test: Chip `U0645F5KJCQ`. Live: Jeanne `U03CM71G34K` |
+| `LEASE_TEST_CHANNEL` | no | Where test posts go. `U0645F5KJCQ` = a DM from the bot to Chip |
+| `LEASE_ISSUE_DRY_RUN` | no | `true` (default) until the live switch, then `false` |
+| `LEASE_SLACK_CHANNEL` | no | Default `C0C7N48M0KE` (#legal-lease-updates) |
+
+`/admin/lease-approval-check` (Admin panel: **Check Lease Approval Setup**) shows what's
+set, what's missing and the latest proposals.
+
+### GitHub token
+
+github.com → Settings → Developer settings → Fine-grained tokens → Generate new token:
+resource owner **turbotenant**, repository access **Only select repositories → main**,
+repository permissions **Issues: Read and write**, organization permissions
+**Projects: Read and write**. The org may need to approve the token. Issues it creates
+show as authored by the token's owner.
