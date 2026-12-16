@@ -366,3 +366,32 @@ class LegiScanSearchCache(Base):
     query: Mapped[str] = mapped_column(Text, primary_key=True)
     results: Mapped[list] = mapped_column(JSON, nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PipelineRun(Base):
+    """The latest run of each background job kind ("daily", "search", ...).
+
+    Run state used to live only in the API process, so a redeploy (every merge
+    to main) wiped an in-flight daily run and its record. This row outlives the
+    process: the run heartbeats into it, and after a restart the new process
+    finds a running row whose heartbeat went stale, claims it, and resumes the
+    run from ``progress`` (or marks it interrupted when it can't resume).
+
+    ``owner`` is the API process (instance id) running it now. ``progress``
+    holds what a resume needs: the counters so far, the adapters already
+    ingested, and the phase (ingest or enrich). ``result`` is set at the end.
+    """
+
+    __tablename__ = "pipeline_run"
+
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    run_token: Mapped[str] = mapped_column(Text, nullable=False)
+    running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    owner: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resumes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    params: Mapped[dict | None] = mapped_column(JSON)
+    progress: Mapped[dict | None] = mapped_column(JSON)
+    result: Mapped[dict | None] = mapped_column(JSON)

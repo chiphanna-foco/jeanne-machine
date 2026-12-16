@@ -31,10 +31,15 @@ MAX_PARSE_RETRIES = 5
 # Unenriched docs stay queued, so starting the run again is safe: do it this
 # many times before going red. Each restart is printed as a warning.
 MAX_RESTARTS = 1
+# The API saves each run in its database and, when a redeploy kills one,
+# the next API process resumes it (up to 2 times). Each resume adds this many
+# minutes to the wait, since the run picks up where it stopped.
+RESUME_EXTRA_MINUTES = 75
 TRIGGER_ATTEMPTS = 10  # the API can take a few minutes to come back up
 COUNT_KEYS = (
     "ingested", "queued", "processed", "relevant", "irrelevant",
     "api_errors", "parse_errors", "parse_retries", "api_stop_reason", "stopped_for_time",
+    "resumes", "skipped_on_resume", "interrupted",
 )
 
 
@@ -64,6 +69,8 @@ def failures(result: dict) -> list[str]:
         out.append(
             f"{parse_retries} doc(s) had unparseable model output this run (queued for retry): {ids}"
         )
+    if result.get("interrupted"):
+        out.append("the run was interrupted by API restarts and could not be resumed")
     if queued and not processed:
         out.append(f"{queued} doc(s) were queued but none was processed")
     if errors and not ingested:
@@ -93,8 +100,9 @@ def wait_for_run(fetch, run_token: str, sleep=time.sleep, clock=time.monotonic) 
     error starts with RESTARTED when the daily record is gone entirely, which
     only happens when the API process restarted (the record is in memory).
     """
-    deadline = clock() + TIMEOUT_MINUTES * 60
+    start = clock()
     read_failures = 0
+    resumes_seen = 0
     while True:
         sleep(POLL_SECONDS)
         try:
@@ -108,15 +116,21 @@ def wait_for_run(fetch, run_token: str, sleep=time.sleep, clock=time.monotonic) 
         read_failures = 0
         rec = find_record(status, run_token)
         if rec is None:
-            # cron-daily writes the record before it returns, so a missing
-            # record means the API restarted (redeploy) and lost the run.
+            # cron-daily writes the record (to the database, too) before it
+            # returns, so a missing record means the API restarted and could
+            # not read the database either (or is older than that change).
             if not (status.get("last_by_kind") or {}).get("daily"):
                 return None, f"{RESTARTED}: no record for daily run {run_token}; the API restarted mid-run (redeploy?)"
             return None, f"daily record belongs to another run, not {run_token}; a second daily run started over this one"
+        resumes = rec.get("resumes") or 0
+        if resumes > resumes_seen:
+            resumes_seen = resumes
+            print(f"::warning::daily run {run_token} was resumed after an API restart (resume {resumes})")
         if not rec.get("running"):
             return rec.get("result") or {}, ""
-        if clock() >= deadline:
-            return None, f"daily run {run_token} still running after {TIMEOUT_MINUTES} minutes"
+        limit = TIMEOUT_MINUTES + RESUME_EXTRA_MINUTES * resumes_seen
+        if clock() - start >= limit * 60:
+            return None, f"daily run {run_token} still running after {limit} minutes"
 
 
 def run_with_restarts(fetch, trigger, run_token: str, sleep=time.sleep, clock=time.monotonic) -> tuple[dict | None, str]:

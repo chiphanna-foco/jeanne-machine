@@ -5,8 +5,9 @@ import hashlib
 import logging
 import os
 import re
+import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -135,7 +136,11 @@ async def lifespan(app: FastAPI):
         run_schema_migrations()
     except Exception as e:
         logger.error(f"Auto-migration on startup failed: {e}")
+    # Heartbeats this process's runs into pipeline_run, and resumes a daily
+    # run that a redeploy killed in the previous process.
+    supervisor = asyncio.create_task(_run_supervisor())
     yield
+    supervisor.cancel()
 
 
 app = FastAPI(
@@ -588,12 +593,25 @@ async def run_pipeline(
 
 # Simple in-memory status tracking
 _pipeline_status = {"running": False, "last_run": None, "last_result": None}
-# Last run per kind ("daily", "weekly_full", "search", ...). _pipeline_status
-# is overwritten by whichever task ran last (the 2-hourly search sweep, for
-# one), so the daily cron's verify step reads its own record from here.
-# In memory: a redeploy clears it, and the verify step treats a missing
-# record as a failure.
+# Last run per kind ("daily", "weekly_full", "search", ...) that THIS process
+# ran. _pipeline_status is overwritten by whichever task ran last (the search
+# sweep, for one), so the daily cron's verify step reads its own record from
+# last_by_kind. Each record is also written to the pipeline_run table (see
+# api/run_store.py), which outlives a redeploy: /admin/pipeline-status reads
+# the table, and _run_supervisor resumes a daily run a restart killed.
 _last_runs: dict[str, dict] = {}
+# Live progress of this process's runs, by kind: what a resume needs
+# (counters so far, adapters already ingested, phase). Heartbeats save it.
+_run_progress: dict[str, dict] = {}
+# Identifies this API process as the owner of the runs it heartbeats.
+INSTANCE_ID = f"{os.environ.get('RAILWAY_DEPLOYMENT_ID', 'local')[:12]}-{uuid.uuid4().hex[:8]}"
+# A daily run is resumed at most this many times; after that it is closed as
+# interrupted (red) rather than chasing a crash loop.
+MAX_RUN_RESUMES = 2
+
+from api.run_store import HEARTBEAT_SECONDS, RunStore  # noqa: E402
+
+_run_store = RunStore(async_session)
 
 
 _run_seq = 0
@@ -614,6 +632,114 @@ def _start_run(kind: str | None, run_token: str | None = None) -> str | None:
         "result": None,
     }
     return run_token
+
+
+async def _begin_run(
+    kind: str | None, run_token: str | None = None, params: dict | None = None
+) -> str | None:
+    """_start_run, and write the new run to pipeline_run before returning."""
+    run_token = _start_run(kind, run_token)
+    if kind:
+        await _run_store.save(
+            kind, run_token, INSTANCE_ID, running=True, params=params, new_run=True
+        )
+    return run_token
+
+
+async def _end_run(kind: str | None, run_token: str | None, results: dict) -> None:
+    """_finish_run, and write the result to pipeline_run."""
+    _finish_run(kind, run_token, results)
+    if not kind:
+        return
+    if (_run_progress.get(kind) or {}).get("run_token") == run_token:
+        _run_progress.pop(kind, None)
+    await _run_store.save(kind, run_token, INSTANCE_ID, running=False, result=_jsonable(results))
+
+
+def _jsonable(value):
+    """A JSON-safe copy (the live results dict keeps changing under us)."""
+    import json
+
+    return json.loads(json.dumps(value, default=str))
+
+
+async def _heartbeat_runs() -> None:
+    """Touch every run this process is running, saving its progress."""
+    for kind, rec in list(_last_runs.items()):
+        if not rec.get("running"):
+            continue
+        prog = _run_progress.get(kind)
+        if prog and prog.get("run_token") != rec["run_token"]:
+            prog = None
+        await _run_store.save(
+            kind,
+            rec["run_token"],
+            INSTANCE_ID,
+            running=True,
+            progress=_jsonable({k: v for k, v in prog.items() if k != "run_token"}) if prog else None,
+        )
+
+
+async def _take_over_stale_runs() -> list[str]:
+    """Claim runs whose process died; resume a daily run, close the rest.
+
+    Returns what it did, one line per run, for logs and tests.
+    """
+    actions = []
+    for row in await _run_store.find_stale(INSTANCE_ID):
+        if not await _run_store.claim(row, INSTANCE_ID):
+            continue
+        resumes = (row.resumes or 0) + 1
+        params = row.params or {}
+        progress = row.progress or {}
+        if params.get("task") == "pipeline" and resumes <= MAX_RUN_RESUMES:
+            msg = f"{row.kind}: resuming run {row.run_token} (resume {resumes} of {MAX_RUN_RESUMES})"
+            logger.warning(f"Restart recovery: {msg}")
+            _start_run(row.kind, row.run_token)
+            _last_runs[row.kind]["resumes"] = resumes
+            asyncio.create_task(
+                _run_pipeline_task(
+                    days_back=params.get("days_back", 3),
+                    batch_size=params.get("batch_size", 300),
+                    states_filter=params.get("states_filter"),
+                    run_kind=row.kind,
+                    run_token=row.run_token,
+                    resume={"progress": progress, "resumes": resumes, "started_at": row.started_at},
+                )
+            )
+        else:
+            why = (
+                f"resumed {MAX_RUN_RESUMES} times already" if params.get("task") == "pipeline"
+                else "this kind of run can't resume"
+            )
+            msg = f"{row.kind}: run {row.run_token} interrupted by an API restart ({why})"
+            logger.error(f"Restart recovery: {msg}")
+            results = dict(progress.get("results") or {})
+            results["interrupted"] = True
+            results["errors"] = list(results.get("errors") or []) + [msg]
+            await _run_store.save(
+                row.kind, row.run_token, INSTANCE_ID, running=False, result=results
+            )
+        actions.append(msg)
+    return actions
+
+
+async def _run_supervisor() -> None:
+    """Background loop for the life of the process: heartbeat, then recover."""
+    tick = 0
+    while True:
+        try:
+            await _heartbeat_runs()
+            # Recovery every other beat. The first check waits a full beat so
+            # a process that just started doesn't race the old one's exit.
+            if tick % 2 == 1:
+                await _take_over_stale_runs()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # never let the supervisor die
+            logger.error(f"Run supervisor: {type(e).__name__}: {e}")
+        tick += 1
+        await asyncio.sleep(HEARTBEAT_SECONDS)
 
 
 def _finish_run(kind: str | None, run_token: str | None, results: dict) -> None:
@@ -639,7 +765,22 @@ def _finish_run(kind: str | None, run_token: str | None, results: dict) -> None:
 async def pipeline_status(token: str | None = Query(default=None)):
     if not _check_admin_token(token):
         return JSONResponse(status_code=403, content={"error": "Invalid admin token"})
-    return {**_pipeline_status, "last_by_kind": _last_runs}
+    # The table has every kind's latest run, including runs that outlived the
+    # process that started them. This process's own live records are fresher
+    # (heartbeats are 30 s apart), so they win for the same run.
+    stored = await _run_store.load_all()
+    by_kind = dict(stored or {})
+    for kind, rec in _last_runs.items():
+        db_rec = by_kind.get(kind)
+        # Tokens start with their UTC start time, so they sort by age.
+        if db_rec is None or (rec.get("run_token") or "") >= (db_rec.get("run_token") or ""):
+            by_kind[kind] = {**(db_rec or {}), **rec}
+    return {
+        **_pipeline_status,
+        "instance": INSTANCE_ID,
+        "run_store_ok": stored is not None,
+        "last_by_kind": by_kind,
+    }
 
 
 async def _enrich_queue(
@@ -1003,17 +1144,53 @@ async def _run_pipeline_task(
     states_filter: list[str] | None = None,
     run_kind: str | None = None,
     run_token: str | None = None,
+    resume: dict | None = None,
 ):
-    """Background task: ingest from all adapters, then enrich."""
+    """Background task: ingest from all adapters, then enrich.
+
+    resume: set by _take_over_stale_runs when an API restart killed this run
+    in another process. Carries the saved progress: the run keeps its counters,
+    skips adapters that finished ingesting, and goes straight to enrichment if
+    ingest was done.
+    """
     global _pipeline_status
     _pipeline_status = {"running": True, "last_run": datetime.utcnow().isoformat(), "last_result": None}
     if run_token is None:  # cron-daily already claimed its record
-        run_token = _start_run(run_kind)
+        run_token = await _begin_run(
+            run_kind,
+            params={
+                "task": "pipeline", "days_back": days_back,
+                "batch_size": batch_size, "states_filter": states_filter,
+            },
+        )
 
     from enrichment.pipeline import new_run_counters
 
+    saved = (resume or {}).get("progress") or {}
     results = {"ingested": 0, "enriched": 0, **new_run_counters(), "errors": []}
-    new_item_ids: list[int] = []
+    results.update(saved.get("results") or {})
+    results["errors"] = list(results.get("errors") or [])
+    new_item_ids: list[int] = list(saved.get("new_item_ids") or [])
+    adapters_done: list[str] = list(saved.get("adapters_done") or [])
+    adapters_started: list[str] = list(saved.get("adapters_started") or [])
+    phase = saved.get("phase") or "ingest"
+    if resume:
+        results["resumes"] = resume.get("resumes", 1)
+        # api_should_stop() would end enrichment at once if the dead process
+        # had stopped for an API outage; this process gets a fresh try.
+        results["api_stop_reason"] = None
+        results["consecutive_api_errors"] = 0
+        results["stopped_for_time"] = False
+    progress = {
+        "run_token": run_token,
+        "phase": phase,
+        "adapters_started": adapters_started,
+        "adapters_done": adapters_done,
+        "new_item_ids": new_item_ids,
+        "results": results,
+    }
+    if run_kind:
+        _run_progress[run_kind] = progress
 
     # Self-heal: if startup left the schema behind the code, every query below
     # fails. Retry the migrations before giving up on the run.
@@ -1094,7 +1271,21 @@ async def _run_pipeline_task(
             if settings.courtlistener_api_token:
                 adapters.append(CourtListenerAdapter())
 
+        if phase != "ingest":
+            adapters = []  # resumed after ingest finished: only enrich is left
         for adapter in adapters:
+            name = adapter.source_name
+            if name in adapters_done:
+                continue
+            if resume and name == "openstates" and name in adapters_started:
+                # The dead process spent part of today's OpenStates quota
+                # (250/day, counted in memory, so this process can't see it).
+                # Fetching again could hit the cap; today's bucket of states
+                # comes round again in the rotation's next cycle.
+                results["skipped_on_resume"] = results.get("skipped_on_resume", []) + [name]
+                adapters_done.append(name)
+                continue
+            adapters_started.append(name)
             try:
                 docs = await adapter.fetch_new_items(since)
                 logger.info(f"{adapter.source_name}: fetched {len(docs)} docs")
@@ -1130,30 +1321,37 @@ async def _run_pipeline_task(
             # still accounted for).
             if getattr(adapter, "source_name", "") in ("legiscan", "legiscan_search"):
                 await _legiscan_after_run(adapter, results)
+            adapters_done.append(name)
 
         # ── Step 2: Enrich ──
+        progress["phase"] = "enrich"
+        # A resumed run enriches only what is left of its batch.
+        enrich_limit = max(batch_size - (results.get("processed") or 0), 0) if resume else batch_size
+        if resume:
+            results["queued"] = results.get("processed") or 0
         # First fetch the list of raw docs to process (in its own session)
         async with async_session() as session:
             query = (
                 select(RawDocument.id)
                 .where(RawDocument.classified_at.is_(None))
                 .order_by(RawDocument.fetched_at.desc())
-                .limit(batch_size)
+                .limit(enrich_limit)
             )
             result = await session.execute(query)
-            raw_ids = list(result.scalars().all())
+            raw_ids = list(result.scalars().all()) if enrich_limit else []
 
         # Then enrich each doc in its own session — one failure won't kill the batch.
         # The daily run gets a time budget so it finishes inside the
-        # workflow's 150-minute verify window.
-        await _enrich_queue(
-            raw_ids,
-            results,
-            new_item_ids,
-            time_budget_minutes=settings.daily_enrich_time_budget_minutes
-            if run_kind == "daily"
-            else None,
-        )
+        # workflow's verify window. A resumed run gets what is left of it,
+        # counted from the original start, but at least 15 minutes.
+        time_budget = settings.daily_enrich_time_budget_minutes if run_kind == "daily" else None
+        if time_budget and resume and resume.get("started_at"):
+            started = resume["started_at"]
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            elapsed = (datetime.now(timezone.utc) - started).total_seconds() / 60
+            time_budget = max(time_budget - elapsed, 15.0)
+        await _enrich_queue(raw_ids, results, new_item_ids, time_budget_minutes=time_budget)
 
         # ── Step 3: Slack push — act-now items only, capped, compact ──
         if new_item_ids and settings.slack_webhook_url:
@@ -1168,7 +1366,7 @@ async def _run_pipeline_task(
         "last_run": datetime.utcnow().isoformat(),
         "last_result": results,
     }
-    _finish_run(run_kind, run_token, results)
+    await _end_run(run_kind, run_token, results)
 
 
 @app.get("/admin/run-enrich")
@@ -2477,7 +2675,12 @@ async def cron_daily(token: str | None = Query(default=None)):
 
     # run_token lets the workflow's verify step find THIS run's record in
     # /admin/pipeline-status -> last_by_kind.daily, not yesterday's.
-    run_token = _start_run("daily")
+    # Written to pipeline_run before we answer, so a redeploy right after
+    # this can't lose the run: the next process resumes it.
+    run_token = await _begin_run(
+        "daily",
+        params={"task": "pipeline", "days_back": 3, "batch_size": 300, "states_filter": None},
+    )
     asyncio.create_task(
         _run_pipeline_task(days_back=3, batch_size=300, run_kind="daily", run_token=run_token)
     )
@@ -2499,7 +2702,7 @@ async def _run_search_sweep_task():
     """
     global _pipeline_status
     _pipeline_status = {"running": True, "last_run": datetime.utcnow().isoformat(), "last_result": None}
-    run_token = _start_run("search")
+    run_token = await _begin_run("search")
     from enrichment.pipeline import new_run_counters
 
     results = {"ingested": 0, "enriched": 0, **new_run_counters(), "errors": []}
@@ -2517,7 +2720,7 @@ async def _run_search_sweep_task():
                 "last_run": datetime.utcnow().isoformat(),
                 "last_result": results,
             }
-            _finish_run("search", run_token, results)
+            await _end_run("search", run_token, results)
             return
         ls_seen = await _legiscan_seen_change_hashes()
         adapter = await _build_legiscan_search_adapter(ls_seen, ls_budget)
@@ -2555,7 +2758,7 @@ async def _run_search_sweep_task():
         "last_run": datetime.utcnow().isoformat(),
         "last_result": results,
     }
-    _finish_run("search", run_token, results)
+    await _end_run("search", run_token, results)
 
 
 @app.get("/admin/cron-search")
@@ -3501,7 +3704,7 @@ async def _run_weekly_full_task():
     global _pipeline_status
     _pipeline_status = {"running": True, "last_run": datetime.utcnow().isoformat(), "last_result": None}
 
-    run_token = _start_run("weekly_full")
+    run_token = await _begin_run("weekly_full")
     from enrichment.pipeline import new_run_counters
 
     results = {
@@ -3629,7 +3832,7 @@ async def _run_weekly_full_task():
         "last_run": datetime.utcnow().isoformat(),
         "last_result": results,
     }
-    _finish_run("weekly_full", run_token, results)
+    await _end_run("weekly_full", run_token, results)
 
 
 # ── Content Drafts ─────────────────────────────────────────────────
