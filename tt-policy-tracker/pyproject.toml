@@ -26,6 +26,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "pytest-cov>=6.0",
+    "aiosqlite>=0.20",  # pipeline_run tests run on SQLite
     "ruff>=0.8",
     "mypy>=1.13",
 ]
