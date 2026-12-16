@@ -395,3 +395,44 @@ class PipelineRun(Base):
     params: Mapped[dict | None] = mapped_column(JSON)
     progress: Mapped[dict | None] = mapped_column(JSON)
     result: Mapped[dict | None] = mapped_column(JSON)
+
+
+class LeaseProposal(Base):
+    """One state's batch of proposed lease changes, waiting on Jeanne in Slack.
+
+    Flow (leases/slack_approval.py): the proposal is posted to Slack with
+    Approve / Request changes buttons. An approver's button click, ✅ reaction
+    or "approved" reply creates the GitHub issue. Any other reply from an
+    approver is treated as requested changes: the draft is rewritten and the
+    new version (a new row, ``parent_id`` set) is posted in the same thread,
+    and this row becomes ``superseded``.
+
+    ``status`` moves only through atomic compare-and-set updates, so a Slack
+    retry or a click plus a reaction can never create two issues:
+    pending -> creating -> issue_created | dry_run | pending (on error)
+    pending -> redrafting -> superseded | pending (on error)
+    """
+
+    __tablename__ = "lease_proposal"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    questions: Mapped[list | None] = mapped_column(JSON)
+    issue_body: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("lease_proposal.id"))
+    slack_channel: Mapped[str | None] = mapped_column(Text)
+    slack_ts: Mapped[str | None] = mapped_column(Text)
+    thread_ts: Mapped[str | None] = mapped_column(Text)
+    is_test: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    approved_by: Mapped[str | None] = mapped_column(Text)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_via: Mapped[str | None] = mapped_column(Text)
+    issue_url: Mapped[str | None] = mapped_column(Text)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

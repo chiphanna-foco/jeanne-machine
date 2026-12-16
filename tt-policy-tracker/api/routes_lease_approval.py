@@ -1,0 +1,210 @@
+"""Routes for lease-change approval in Slack (logic in leases/slack_approval.py).
+
+Slack calls (signed with SLACK_SIGNING_SECRET, no other auth):
+  POST /slack/events        Events API: url_verification, reaction_added, message
+  POST /slack/interactions  Interactivity: the Approve / Request changes buttons
+
+Callers that make proposals (X-Jeanne-Key, like the rest of /api/*):
+  POST /api/lease-proposals     {state, title, summary, issue_body, questions?, test?}
+
+Admin (?token=ADMIN_TOKEN; GET, so .github/workflows/admin.yml can call them):
+  GET /admin/lease-approval-check     what's configured, what's missing, recent proposals
+  GET /admin/lease-proposals/test-post   post a TEST proposal to LEASE_TEST_CHANNEL
+
+Slack needs a 200 within 3 seconds, so the work runs as a background task.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import urllib.parse
+
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from config import settings
+from leases.slack_approval import (
+    GitHubClient,
+    LeaseApprovalService,
+    SlackClient,
+    approver_ids,
+    issue_labels,
+    verify_slack_signature,
+)
+from storage.database import async_session
+from storage.models import LeaseProposal
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+_service: LeaseApprovalService | None = None
+
+
+def get_service() -> LeaseApprovalService:
+    global _service
+    if _service is None:
+        gh = GitHubClient(settings.lease_github_token) if settings.lease_github_token else None
+        _service = LeaseApprovalService(async_session, SlackClient(settings.slack_bot_token), gh)
+    return _service
+
+
+def _admin_ok(token: str | None) -> bool:
+    return not settings.admin_token or token == settings.admin_token
+
+
+async def _verified_body(request: Request) -> bytes:
+    body = await request.body()
+    if not settings.slack_signing_secret:
+        raise HTTPException(status_code=503, detail="SLACK_SIGNING_SECRET is not set")
+    if not verify_slack_signature(settings.slack_signing_secret,
+                                  request.headers.get("X-Slack-Request-Timestamp"),
+                                  request.headers.get("X-Slack-Signature"), body):
+        raise HTTPException(status_code=401, detail="bad Slack signature")
+    return body
+
+
+async def _run(coro, what: str) -> None:
+    try:
+        result = await coro
+        logger.info(f"lease approval {what}: {result}")
+    except Exception:
+        logger.exception(f"lease approval {what} failed")
+
+
+@router.post("/slack/events")
+async def slack_events(request: Request, background: BackgroundTasks):
+    if not settings.slack_signing_secret:
+        # Setup order: Slack checks this URL when the app is created, before its
+        # signing secret can be on Railway. Echoing a challenge is harmless;
+        # nothing else is accepted until the secret is set.
+        data = json.loads(await request.body() or b"{}")
+        if data.get("type") == "url_verification":
+            return {"challenge": data.get("challenge")}
+    body = await _verified_body(request)
+    data = json.loads(body or b"{}")
+    if data.get("type") == "url_verification":
+        return {"challenge": data.get("challenge")}
+    svc = get_service()
+    if data.get("type") == "event_callback" and not svc.seen(data.get("event_id")):
+        background.add_task(_run, svc.handle_event(data.get("event") or {}), "event")
+    return {"ok": True}
+
+
+@router.post("/slack/interactions")
+async def slack_interactions(request: Request, background: BackgroundTasks):
+    body = await _verified_body(request)
+    form = urllib.parse.parse_qs(body.decode())
+    payload = json.loads((form.get("payload") or ["{}"])[0])
+    if payload.get("type") == "block_actions":
+        background.add_task(_run, get_service().handle_action(payload), "action")
+    return JSONResponse({})
+
+
+class ProposalIn(BaseModel):
+    state: str = Field(..., description="Two-letter state or state name, e.g. WA")
+    title: str = Field(..., description="GitHub issue title")
+    summary: str = Field(..., description="Short Slack summary: one bullet per change")
+    issue_body: str = Field(..., description="Full GitHub issue body, markdown, devs' format")
+    questions: list[str] = Field(default_factory=list, description="Open questions for Jeanne")
+    test: bool = Field(default=False, description="Post to LEASE_TEST_CHANNEL; issue goes to the test repo")
+
+
+def _missing_config() -> list[str]:
+    missing = []
+    if not settings.slack_bot_token:
+        missing.append("SLACK_BOT_TOKEN")
+    if not settings.slack_signing_secret:
+        missing.append("SLACK_SIGNING_SECRET")
+    if not approver_ids():
+        missing.append("LEASE_APPROVER_IDS")
+    return missing
+
+
+async def _post(p: ProposalIn) -> dict:
+    missing = _missing_config()
+    if missing:
+        raise HTTPException(status_code=503, detail=f"not configured: {', '.join(missing)}")
+    channel = settings.lease_test_channel if p.test else settings.lease_slack_channel
+    if p.test and not channel:
+        raise HTTPException(status_code=400, detail="LEASE_TEST_CHANNEL is not set")
+    if p.test and channel == settings.lease_slack_channel:
+        raise HTTPException(status_code=400, detail="test posts can't go to the live lease channel")
+    prop = await get_service().create_and_post(
+        state=p.state, title=p.title, summary=p.summary, issue_body=p.issue_body,
+        questions=p.questions, channel=channel, is_test=p.test)
+    return {"ok": True, "id": prop.id, "channel": prop.slack_channel, "ts": prop.slack_ts,
+            "status": prop.status}
+
+
+@router.post("/api/lease-proposals")
+async def create_lease_proposal(p: ProposalIn):
+    return await _post(p)
+
+
+SAMPLE = ProposalIn(
+    state="Testland",
+    title="[TEST] Testland lease changes (approval flow test, not a real change)",
+    summary=("This is a *test* of the lease approval flow. Nothing here is a real change.\n"
+             "- *Late Rent*: grace period goes from 3 to 5 days (made-up law)\n"
+             "- *NEW Sample Disclosure*: add a one-line disclosure for leases starting 2027-01-01"),
+    questions=["Should tenants keep 30 days' notice, or move to the 20 the (made-up) law allows?"],
+    issue_body=(
+        "## Testland lease changes (TEST)\n\n"
+        "Test of the Slack approval flow. Not a real law; do not build.\n\n"
+        "### 1. Late Rent (Testland)\n"
+        "- **When it shows:** every Testland lease\n"
+        "- **Current wording:** \"Rent is late after 3 days.\"\n"
+        "- **New wording:** \"Rent is late after 5 days.\"\n"
+        "- **Effective:** leases starting 2027-01-01 or later\n\n"
+        "### 2. NEW Sample Disclosure (Testland)\n"
+        "- **When it shows:** every Testland lease\n"
+        "- **New wording:** \"This is a sample disclosure.\"\n"
+        "- **Builder question:** none\n"),
+    test=True,
+)
+
+
+@router.get("/admin/lease-proposals/test-post")
+async def lease_test_post(token: str | None = Query(default=None)):
+    """Post a made-up TEST proposal to LEASE_TEST_CHANNEL (never the live channel)."""
+    if not _admin_ok(token):
+        raise HTTPException(status_code=401, detail="bad token")
+    return await _post(SAMPLE)
+
+
+@router.get("/admin/lease-approval-check")
+async def lease_approval_check(token: str | None = Query(default=None), limit: int = 10):
+    """Config (never secret values), whether the bot can post, and recent proposals."""
+    if not _admin_ok(token):
+        raise HTTPException(status_code=401, detail="bad token")
+    out: dict = {
+        "missing": _missing_config(),
+        "dry_run": settings.lease_issue_dry_run,
+        "github_token_set": bool(settings.lease_github_token),
+        "live_channel": settings.lease_slack_channel,
+        "test_channel": settings.lease_test_channel or None,
+        "approvers": sorted(approver_ids()),
+        "issue_repo": settings.lease_issue_repo,
+        "test_issue_repo": settings.lease_test_issue_repo,
+        "labels": issue_labels(),
+        "project": settings.lease_issue_project or None,
+    }
+    if settings.slack_bot_token:
+        try:
+            auth = await SlackClient(settings.slack_bot_token).call("auth.test")
+            out["slack_bot"] = {"ok": True, "user": auth.get("user"), "team": auth.get("team")}
+        except Exception as e:
+            out["slack_bot"] = {"ok": False, "error": str(e)[:200]}
+    async with async_session() as s:
+        rows = (await s.execute(select(LeaseProposal).order_by(LeaseProposal.id.desc())
+                                .limit(min(limit, 50)))).scalars().all()
+    out["recent"] = [{
+        "id": r.id, "state": r.state, "version": r.version, "status": r.status,
+        "test": r.is_test, "approved_by": r.approved_by, "approved_via": r.approved_via,
+        "issue_url": r.issue_url, "last_error": r.last_error,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
+    } for r in rows]
+    return out

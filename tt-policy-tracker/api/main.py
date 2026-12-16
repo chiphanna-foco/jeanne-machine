@@ -163,6 +163,10 @@ from api.routes_items_drafts import install_api_key_guard, router as items_draft
 install_api_key_guard(app)  # X-Jeanne-Key on /api/*; /health and /admin/* unchanged
 app.include_router(items_drafts_router)
 
+from api.routes_lease_approval import router as lease_approval_router  # noqa: E402
+
+app.include_router(lease_approval_router)  # /slack/*, /api/lease-proposals, /admin/lease-*
+
 
 # ── Health ──────────────────────────────────────────────────────────
 

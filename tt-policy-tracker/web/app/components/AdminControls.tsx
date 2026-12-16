@@ -258,6 +258,23 @@ const ACTIONS: Action[] = [
     icon: "🔍",
     view: true,
   },
+  {
+    key: "lease-approval-check",
+    label: "Check Lease Approval Setup",
+    description: "Slack lease approval: what's set and what's missing, whether issues are a dry run, and the latest proposals with their status and issue links.",
+    path: "/admin/lease-approval-check",
+    icon: "📝",
+    view: true,
+  },
+  {
+    key: "lease-test-post",
+    label: "Post Test Lease Proposal",
+    description: "Post a made-up TEST proposal to the lease test channel (never #legal-lease-updates). Approve it there to test the flow; a test issue goes to jeanne-machine, not turbotenant/main.",
+    path: "/admin/lease-proposals/test-post",
+    confirmText: "Post a TEST lease proposal to the test channel or DM?",
+    icon: "🧪",
+    view: true,
+  },
 ];
 
 function formatTimestamp(iso: string | null): string {
