@@ -55,7 +55,7 @@ go in the same proposal, not separate posts.
 | `SLACK_SIGNING_SECRET` | yes | Signing Secret from the Slack app's Basic Information |
 | `LEASE_GITHUB_TOKEN` | yes | Fine-grained token, see below. Not needed for the dry-run test |
 | `LEASE_APPROVER_IDS` | no | Slack user ids, comma-separated. Test: Chip `U0645F5KJCQ`. Live: Jeanne `U03CM71G34K` |
-| `LEASE_TEST_CHANNEL` | no | Where test posts go. `U0645F5KJCQ` = a DM from the bot to Chip |
+| `LEASE_TEST_CHANNEL` | no | Where test posts go. `U0645F5KJCQ` = a DM from the bot to Chip. Replying there needs App Home → Messages Tab on, with "Allow users to send messages" checked (the manifest sets both) |
 | `LEASE_ISSUE_DRY_RUN` | no | `true` (default) until the live switch, then `false` |
 | `LEASE_SLACK_CHANNEL` | no | Default `C0C7N48M0KE` (#legal-lease-updates) |
 
