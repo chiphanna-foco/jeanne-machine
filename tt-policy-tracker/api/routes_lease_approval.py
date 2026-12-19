@@ -20,6 +20,7 @@ import json
 import logging
 import urllib.parse
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -34,6 +35,7 @@ from leases.slack_approval import (
     build_github_clients,
     github_app_missing,
     issue_labels,
+    safe_error,
     verify_slack_signature,
 )
 from storage.database import async_session
@@ -73,8 +75,9 @@ async def _run(coro, what: str) -> None:
     try:
         result = await coro
         logger.info(f"lease approval {what}: {result}")
-    except Exception:
-        logger.exception(f"lease approval {what} failed")
+    except Exception as e:  # noqa: BLE001 - background task: log and move on
+        # No traceback: it can carry text we can't scrub. Type + scrubbed message only.
+        logger.error(f"lease approval {what} failed: {type(e).__name__}: {safe_error(e)}")
 
 
 @router.post("/slack/events")
@@ -178,10 +181,13 @@ async def lease_test_post(token: str | None = Query(default=None)):
     return await _post(SAMPLE)
 
 
-async def _github_check() -> dict:
+async def _github_check(live=None, test=None) -> dict:
     """Which credentials each repo uses, and (if the app is set) what it can reach.
-    Never returns key or token values."""
-    live, test = build_github_clients()
+    Uses the running service's clients (so the cached app token is reused) unless
+    clients are passed in. Never returns key or token values."""
+    if live is None and test is None:
+        svc = get_service()
+        live, test = svc.github, svc.github_test
     missing = github_app_missing()
     out: dict = {
         "live_auth": live.kind if live else None,
@@ -201,8 +207,8 @@ async def _github_check() -> dict:
                 repos = await live.installation_repos()
                 out["app"] = {"ok": True, "repos": repos,
                               "issue_repo_reachable": settings.lease_issue_repo in repos}
-            except Exception as e:
-                out["app"] = {"ok": False, "error": str(e)[:200]}
+            except (httpx.HTTPError, RuntimeError, ValueError) as e:
+                out["app"] = {"ok": False, "error": safe_error(e, 200)}
     return out
 
 
@@ -229,7 +235,7 @@ async def lease_approval_check(token: str | None = Query(default=None), limit: i
             auth = await SlackClient(settings.slack_bot_token).call("auth.test")
             out["slack_bot"] = {"ok": True, "user": auth.get("user"), "team": auth.get("team")}
         except Exception as e:
-            out["slack_bot"] = {"ok": False, "error": str(e)[:200]}
+            out["slack_bot"] = {"ok": False, "error": safe_error(e, 200)}
     async with async_session() as s:
         rows = (await s.execute(select(LeaseProposal).order_by(LeaseProposal.id.desc())
                                 .limit(min(limit, 50)))).scalars().all()

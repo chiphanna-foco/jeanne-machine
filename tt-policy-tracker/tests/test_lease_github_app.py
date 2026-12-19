@@ -159,7 +159,22 @@ def test_escaped_newlines_in_the_key_are_accepted(keypair):
 def test_bad_key_is_reported_without_echoing_it():
     auth = sa.GitHubAppAuth(APP_ID, INSTALLATION_ID, "not-a-real-key-SENTINEL")
     err = auth.key_error()
-    assert err and "SENTINEL" not in err
+    assert err and "SENTINEL" not in err and "PRIVATE_KEY" in err
+
+
+def test_missing_pyjwt_is_named_not_blamed_on_the_key(monkeypatch, keypair):
+    import sys
+    monkeypatch.setitem(sys.modules, "jwt", None)  # makes `import jwt` fail
+    err = sa.GitHubAppAuth(APP_ID, INSTALLATION_ID, keypair[0]).key_error()
+    assert err and "PyJWT" in err
+
+
+async def test_malformed_token_response_is_a_clean_error(keypair):
+    transport = httpx.MockTransport(lambda r: httpx.Response(201, json={"oops": True}))
+    auth = sa.GitHubAppAuth(APP_ID, INSTALLATION_ID, keypair[0], transport=transport)
+    with pytest.raises(RuntimeError, match="no token/expires_at"):
+        await auth.token()
+    assert auth._token is None  # nothing half-cached
 
 
 # ── GitHubClient on app auth ────────────────────────────────────────
@@ -334,7 +349,7 @@ async def test_full_approval_through_the_app_client(sm, keypair):
 
 async def test_setup_check_reports_auth_without_secrets(creds, keypair):
     creds(app=False, token=True, partial=True)
-    out = await routes._github_check()
+    out = await routes._github_check(*sa.build_github_clients())
     assert out["live_auth"] == "token" and out["test_auth"] == "token"
     assert out["app_missing"] == ["LEASE_GITHUB_APP_INSTALLATION_ID",
                                   "LEASE_GITHUB_APP_PRIVATE_KEY"]
@@ -344,7 +359,139 @@ async def test_setup_check_reports_auth_without_secrets(creds, keypair):
 async def test_setup_check_flags_a_bad_key_before_any_network(monkeypatch, creds):
     creds(app=True, token=False)
     monkeypatch.setattr(settings, "lease_github_app_private_key", "garbage-SENTINEL")
-    out = await routes._github_check()  # key_error short-circuits: no HTTP call is made
+    # key_error short-circuits: no HTTP call is made
+    out = await routes._github_check(*sa.build_github_clients())
     assert out["live_auth"] == "app" and out["app"]["ok"] is False
     assert out["app_private_key_set"] is True
     assert "SENTINEL" not in json.dumps(out)
+
+
+async def test_bad_key_at_approval_reopens_without_leaking(sm, monkeypatch):
+    calls = []
+    transport = httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(500))
+    auth = sa.GitHubAppAuth(APP_ID, INSTALLATION_ID, "bad-key-SENTINEL", transport=transport)
+    slack = FakeSlack()
+    svc = sa.LeaseApprovalService(sm, slack, sa.GitHubClient(auth=auth, transport=transport))
+    p = await _post(svc, False)
+    assert await svc.approve(p.id, JEANNE, "button") == "github_error"
+    assert calls == []  # failed before any request
+    p2 = await svc._get(p.id)
+    assert p2.status == "pending" and "SENTINEL" not in (p2.last_error or "")
+    assert not any("SENTINEL" in t for t in slack.texts())
+
+
+async def test_setup_check_lists_what_the_app_can_reach(creds, keypair):
+    creds(app=True, token=True)
+    gh, _, api, _ = _app(keypair)
+    token_client = sa.GitHubClient("github_pat_FAKE")
+    out = await routes._github_check(gh, token_client)
+    assert out["app"] == {"ok": True, "repos": ["turbotenant/main"],
+                          "issue_repo_reachable": True}
+    assert out["live_auth"] == "app" and out["test_auth"] == "token"
+    dumped = json.dumps(out)
+    assert "ghs_fake" not in dumped and "PRIVATE KEY" not in dumped
+    assert not any(r.url.path.endswith("/issues") for r in api.requests)  # read-only
+
+
+# ── diagnostics never echo secrets ──────────────────────────────────
+
+ECHO_TOKEN = "ghs_ECHOEDtoken1234567890abcdef"
+ECHO_PAT = "github_pat_ECHOED_1234567890abcdefXYZ"
+ECHO_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxIn0.c2lnbmF0dXJl"
+ECHO_BODY = "SECRET-ISSUE-BODY-TEXT"
+
+
+def _echo_response(status):
+    """A hostile/buggy response that echoes credentials and the issue body."""
+    body = (f"Bearer {ECHO_TOKEN} {ECHO_PAT} {ECHO_JWT} {ECHO_BODY} "
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEecho\n-----END RSA PRIVATE KEY-----")
+    return httpx.Response(status, text=body, headers={"x-github-request-id": "AB12:34CD"})
+
+
+def _assert_clean(text):
+    for leaked in (ECHO_TOKEN, ECHO_PAT, ECHO_JWT, ECHO_BODY, "MIIEecho", "PRIVATE KEY-----"):
+        assert leaked not in text, f"leaked {leaked!r} in {text!r}"
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 422, 500])
+async def test_issue_create_errors_carry_status_not_body(status):
+    gh = sa.GitHubClient("github_pat_FAKE",
+                         transport=httpx.MockTransport(lambda r: _echo_response(status)))
+    with pytest.raises(RuntimeError) as e:
+        await gh.create_issue("turbotenant/main", "t", ECHO_BODY, [])
+    _assert_clean(str(e.value))
+    assert f"HTTP {status}" in str(e.value) and "AB12:34CD" in str(e.value)
+
+
+async def test_token_mint_error_carries_status_not_body(keypair):
+    auth = sa.GitHubAppAuth(APP_ID, INSTALLATION_ID, keypair[0],
+                            transport=httpx.MockTransport(lambda r: _echo_response(401)))
+    with pytest.raises(RuntimeError) as e:
+        await auth.token()
+    _assert_clean(str(e.value))
+    assert "HTTP 401" in str(e.value)
+
+
+async def test_graphql_errors_give_types_not_messages():
+    def handler(request):
+        return httpx.Response(200, json={"errors": [
+            {"type": "FORBIDDEN", "message": f"token {ECHO_TOKEN} {ECHO_BODY}"}]})
+
+    gh = sa.GitHubClient("github_pat_FAKE", transport=httpx.MockTransport(handler))
+    with pytest.raises(RuntimeError) as e:
+        await gh.add_to_project("turbotenant/22", "I_1")
+    _assert_clean(str(e.value))
+    assert "FORBIDDEN" in str(e.value)
+
+
+def test_safe_error_scrubs_patterns_and_configured_values(monkeypatch, keypair):
+    monkeypatch.setattr(settings, "lease_github_token", "plain-config-secret-value")
+    monkeypatch.setattr(settings, "lease_github_app_private_key", keypair[0])
+    key_line = keypair[0].splitlines()[1]
+    raw = (f"boom {ECHO_TOKEN} {ECHO_PAT} {ECHO_JWT} xoxb-123-456-abc plain-config-secret-value "
+           f"{key_line} Bearer abcdefghijkl")
+    out = sa.safe_error(RuntimeError(raw), 1000)
+    _assert_clean(out)
+    for leaked in ("xoxb-123", "plain-config-secret-value", key_line, "abcdefghijkl"):
+        assert leaked not in out
+    assert out.startswith("boom")
+
+
+async def test_slack_notice_and_last_error_stay_clean_on_echoing_github(sm):
+    class EchoingGitHub(FakeGitHub):
+        async def create_issue(self, repo, title, body, labels):
+            raise RuntimeError(f"weird failure {ECHO_TOKEN} {ECHO_JWT}")
+
+    slack = FakeSlack()
+    svc = sa.LeaseApprovalService(sm, slack, EchoingGitHub())
+    p = await _post(svc, False)
+    assert await svc.approve(p.id, JEANNE, "button") == "github_error"
+    p2 = await svc._get(p.id)
+    _assert_clean(p2.last_error or "")
+    for t in slack.texts():
+        _assert_clean(t)
+    assert any("could not be created" in t for t in slack.texts())  # notice still sent
+
+
+async def test_board_failure_notice_is_clean_and_issue_flow_intact(sm):
+    class BoardEcho(FakeGitHub):
+        async def add_to_project(self, project, node_id):
+            raise RuntimeError(f"board said {ECHO_TOKEN}")
+
+    slack, gh = FakeSlack(), BoardEcho()
+    svc = sa.LeaseApprovalService(sm, slack, gh)
+    p = await _post(svc, False)
+    assert await svc.approve(p.id, JEANNE, "button") == "issue_created"
+    assert gh.issues  # the approved issue still carries its real body
+    for t in slack.texts():
+        _assert_clean(t)
+
+
+async def test_background_task_logs_are_clean(caplog):
+    async def boom():
+        raise RuntimeError(f"fail {ECHO_TOKEN} {ECHO_JWT}")
+
+    with caplog.at_level("ERROR"):
+        await routes._run(boom(), "test")
+    _assert_clean(caplog.text)
+    assert "RuntimeError" in caplog.text
