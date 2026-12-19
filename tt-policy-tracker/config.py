@@ -173,8 +173,16 @@ class Settings(BaseSettings):
     lease_issue_labels: str = "Leasing Team"
     lease_issue_project: str = "turbotenant/22"  # org/number of the Projects board; "" = skip
     lease_issue_dry_run: bool = True
-    # Fine-grained token: Issues read/write on lease_issue_repo (+ org Projects
-    # read/write for the board). Set from Chip's Mac only.
+    # GitHub App (preferred for lease_issue_repo): the server signs a JWT with the
+    # app's private key and swaps it for a 1-hour installation token, refreshed
+    # automatically. All three must be set to use it. The private key is the
+    # whole .pem text; literal "\n" sequences are accepted. Set from Chip's Mac only.
+    lease_github_app_id: str = ""
+    lease_github_app_installation_id: str = ""
+    lease_github_app_private_key: str = ""
+    # Fixed fine-grained token. Fallback for lease_issue_repo when the app isn't
+    # set, and what test issues in lease_test_issue_repo use when the app is set
+    # (the app is installed on turbotenant/main only). Set from Chip's Mac only.
     lease_github_token: str = ""
     # Test proposals go to this repo instead, so a test never touches turbotenant/main.
     lease_test_issue_repo: str = "chiphanna-foco/jeanne-machine"

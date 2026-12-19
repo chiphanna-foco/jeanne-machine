@@ -23,6 +23,7 @@ retry, or a click plus a reaction, can never make two issues.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -196,21 +197,133 @@ class SlackClient:
         return data
 
 
-class GitHubClient:
-    def __init__(self, token: str):
-        self.token = token
+class StaticToken:
+    """A fixed token (fine-grained personal token)."""
 
-    def _headers(self) -> dict:
-        return {"Authorization": f"Bearer {self.token}",
+    kind = "token"
+
+    def __init__(self, token: str):
+        self._token = token
+
+    async def token(self) -> str:
+        return self._token
+
+    def invalidate(self) -> None:  # a fixed token can't be refreshed
+        pass
+
+
+def normalize_private_key(pem: str) -> str:
+    """Railway values often arrive with literal \\n instead of line breaks."""
+    pem = (pem or "").strip().strip('"').strip("'")
+    if "\\n" in pem and "\n" not in pem:
+        pem = pem.replace("\\n", "\n")
+    return pem
+
+
+class GitHubAppAuth:
+    """GitHub App installation tokens: sign a JWT with the app's private key,
+    swap it for a 1-hour installation token, and refresh it 5 minutes early.
+    The token is kept in memory only and never logged."""
+
+    kind = "app"
+    REFRESH_MARGIN = 300  # seconds before expiry to mint a new token
+    JWT_LIFETIME = 540  # GitHub allows at most 10 minutes
+
+    def __init__(self, app_id: str, installation_id: str, private_key: str, *,
+                 api: str = GITHUB_API, clock=time.time,
+                 transport: httpx.AsyncBaseTransport | None = None):
+        self.app_id = str(app_id).strip()
+        self.installation_id = str(installation_id).strip()
+        self._private_key = normalize_private_key(private_key)
+        self.api = api
+        self.clock = clock
+        self._transport = transport
+        self._token: str | None = None
+        self._expires_at = 0.0
+        self._lock = asyncio.Lock()
+
+    def app_jwt(self) -> str:
+        import jwt  # PyJWT[crypto]
+
+        now = int(self.clock())
+        # iat 60s in the past absorbs clock drift, as GitHub recommends.
+        return jwt.encode({"iat": now - 60, "exp": now + self.JWT_LIFETIME, "iss": self.app_id},
+                          self._private_key, algorithm="RS256")
+
+    def key_error(self) -> str | None:
+        """None if the private key can sign; otherwise a short reason (no key text)."""
+        try:
+            self.app_jwt()
+            return None
+        except Exception as e:
+            return f"{type(e).__name__}: private key can't sign an RS256 JWT"
+
+    def _fresh(self) -> bool:
+        return bool(self._token) and self.clock() < self._expires_at - self.REFRESH_MARGIN
+
+    async def token(self) -> str:
+        if self._fresh():
+            return self._token  # type: ignore[return-value]
+        async with self._lock:
+            if self._fresh():  # another caller refreshed while we waited
+                return self._token  # type: ignore[return-value]
+            headers = {"Authorization": f"Bearer {self.app_jwt()}",
+                       "Accept": "application/vnd.github+json",
+                       "X-GitHub-Api-Version": "2022-11-28"}
+            url = f"{self.api}/app/installations/{self.installation_id}/access_tokens"
+            async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+                r = await client.post(url, headers=headers)
+            if r.status_code >= 300:
+                raise RuntimeError(f"GitHub App token request failed: HTTP {r.status_code} "
+                                   f"{r.text[:300]}")
+            data = r.json()
+            expires = datetime.fromisoformat(data["expires_at"])
+            self._token = data["token"]
+            self._expires_at = expires.timestamp()
+            return self._token
+
+    def invalidate(self) -> None:
+        self._token = None
+        self._expires_at = 0.0
+
+
+class GitHubClient:
+    """Issues + Projects calls. Auth is a fixed token or a GitHub App;
+    `GitHubClient("tok")` keeps working as before."""
+
+    def __init__(self, token: str | None = None, *, auth: StaticToken | GitHubAppAuth | None = None,
+                 transport: httpx.AsyncBaseTransport | None = None):
+        self.auth = auth or StaticToken(token or "")
+        self._transport = transport
+
+    @property
+    def kind(self) -> str:
+        return self.auth.kind
+
+    async def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {await self.auth.token()}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28"}
 
+    async def _post(self, client: httpx.AsyncClient, url: str, payload: dict) -> httpx.Response:
+        """POST; on a 401 drop the cached app token and try once more.
+        A 401 means nothing was created, so the retry can't make a duplicate."""
+        r = await client.post(url, headers=await self._headers(), json=payload)
+        if r.status_code == 401 and self.auth.kind == "app":
+            self.auth.invalidate()
+            r = await client.post(url, headers=await self._headers(), json=payload)
+        return r
+
     async def create_issue(self, repo: str, title: str, body: str, labels: list[str]) -> dict:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(f"{GITHUB_API}/repos/{repo}/issues", headers=self._headers(),
-                                  json={"title": title, "body": body, "labels": labels})
+        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            r = await self._post(client, f"{GITHUB_API}/repos/{repo}/issues",
+                                 {"title": title, "body": body, "labels": labels})
         if r.status_code >= 300:
-            raise RuntimeError(f"GitHub issue create failed: HTTP {r.status_code} {r.text[:300]}")
+            hint = ""
+            if r.status_code == 404 and self.auth.kind == "app":
+                hint = " (is the GitHub App installed on this repo?)"
+            raise RuntimeError(f"GitHub issue create failed: HTTP {r.status_code}{hint} "
+                               f"{r.text[:300]}")
         return r.json()
 
     async def add_to_project(self, project: str, issue_node_id: str) -> None:
@@ -218,18 +331,62 @@ class GitHubClient:
         q = ("query($org:String!,$n:Int!){organization(login:$org){projectV2(number:$n){id}}}")
         m = ("mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c})"
              "{item{id}}}")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(f"{GITHUB_API}/graphql", headers=self._headers(),
-                                  json={"query": q, "variables": {"org": org, "n": int(number)}})
+        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            r = await self._post(client, f"{GITHUB_API}/graphql",
+                                 {"query": q, "variables": {"org": org, "n": int(number)}})
             data = r.json()
             pid = (((data.get("data") or {}).get("organization") or {}).get("projectV2") or {}).get("id")
             if not pid:
                 raise RuntimeError(f"project {project} not found: {data.get('errors')}")
-            r = await client.post(f"{GITHUB_API}/graphql", headers=self._headers(),
-                                  json={"query": m, "variables": {"p": pid, "c": issue_node_id}})
+            r = await self._post(client, f"{GITHUB_API}/graphql",
+                                 {"query": m, "variables": {"p": pid, "c": issue_node_id}})
             data = r.json()
             if data.get("errors"):
                 raise RuntimeError(f"add to project failed: {data['errors']}")
+
+    async def installation_repos(self) -> list[str]:
+        """Repos a GitHub App installation can reach (read-only; for the setup check)."""
+        async with httpx.AsyncClient(timeout=30.0, transport=self._transport) as client:
+            r = await client.get(f"{GITHUB_API}/installation/repositories?per_page=100",
+                                 headers=await self._headers())
+        if r.status_code >= 300:
+            raise RuntimeError(f"HTTP {r.status_code} {r.text[:200]}")
+        return [repo["full_name"] for repo in r.json().get("repositories", [])]
+
+
+_APP_SETTINGS = {
+    "LEASE_GITHUB_APP_ID": "lease_github_app_id",
+    "LEASE_GITHUB_APP_INSTALLATION_ID": "lease_github_app_installation_id",
+    "LEASE_GITHUB_APP_PRIVATE_KEY": "lease_github_app_private_key",
+}
+
+
+def github_app_missing() -> list[str]:
+    """Which of the three app settings are empty (all three = app not in use)."""
+    return [env for env, attr in _APP_SETTINGS.items() if not getattr(settings, attr).strip()]
+
+
+def build_github_clients() -> tuple[GitHubClient | None, GitHubClient | None]:
+    """(live, test) clients.
+
+    Live issues (LEASE_ISSUE_REPO) use the GitHub App when all three app
+    settings are set, else LEASE_GITHUB_TOKEN. Test issues
+    (LEASE_TEST_ISSUE_REPO) use LEASE_GITHUB_TOKEN when it is set, because the
+    app is installed on turbotenant/main only; else they fall back to the live
+    client. None means no credentials: approvals behave like a dry run.
+    """
+    token = GitHubClient(settings.lease_github_token) if settings.lease_github_token else None
+    app = None
+    missing = github_app_missing()
+    if not missing:
+        app = GitHubClient(auth=GitHubAppAuth(settings.lease_github_app_id,
+                                              settings.lease_github_app_installation_id,
+                                              settings.lease_github_app_private_key))
+    elif len(missing) < len(_APP_SETTINGS):
+        logger.warning("GitHub App partly configured, not used; missing %s", ", ".join(missing))
+    live = app or token
+    test = token or live
+    return live, test
 
 
 # ── The service ─────────────────────────────────────────────────────
@@ -237,10 +394,13 @@ class GitHubClient:
 
 class LeaseApprovalService:
     def __init__(self, sessionmaker: async_sessionmaker[AsyncSession],
-                 slack: SlackClient, github: GitHubClient | None, redrafter=None):
+                 slack: SlackClient, github: GitHubClient | None, redrafter=None,
+                 *, github_test: GitHubClient | None = None):
         self.sessionmaker = sessionmaker
         self.slack = slack
         self.github = github
+        # Test proposals go to LEASE_TEST_ISSUE_REPO, which may need other credentials.
+        self.github_test = github_test if github_test is not None else github
         self.redrafter = redrafter or redraft_with_claude
         self._seen_events: dict[str, float] = {}
 
@@ -369,19 +529,22 @@ class LeaseApprovalService:
         project = settings.lease_issue_project if not p.is_test else ""
         body = issue_body_with_footer(p, await self._permalink(p), await self._user_name(user))
 
-        if settings.lease_issue_dry_run or self.github is None:
+        github = self.github_test if p.is_test else self.github
+        if settings.lease_issue_dry_run or github is None:
             await self._set(p.id, status="dry_run")
             note = f"✅ Approved by <@{user}> (dry run: no issue created)"
             await self._close_post(p, note)
+            how = ("Turn this on with LEASE_ISSUE_DRY_RUN=false on Railway."
+                   if settings.lease_issue_dry_run else
+                   "No GitHub credentials are set (GitHub App or LEASE_GITHUB_TOKEN).")
             await self._thread_note(p, (
                 f"{note}.\nWould have created *{p.title}* in `{repo}` with labels "
                 f"{', '.join(f'`{lbl}`' for lbl in labels) or 'none'}"
-                f"{f' on board `{project}`' if project else ''}. "
-                f"Turn this on with LEASE_ISSUE_DRY_RUN=false on Railway."))
+                f"{f' on board `{project}`' if project else ''}. {how}"))
             return "dry_run"
 
         try:
-            issue = await self.github.create_issue(repo, p.title, body, labels)
+            issue = await github.create_issue(repo, p.title, body, labels)
         except Exception as e:
             await self._set(p.id, status="pending", last_error=str(e)[:500],
                             approved_by=None, approved_at=None, approved_via=None)
@@ -395,7 +558,7 @@ class LeaseApprovalService:
         board_note = ""
         if project:
             try:
-                await self.github.add_to_project(project, issue["node_id"])
+                await github.add_to_project(project, issue["node_id"])
                 board_note = f" It's on board `{project}`."
             except Exception as e:
                 await self._set(p.id, last_error=f"project: {str(e)[:400]}")

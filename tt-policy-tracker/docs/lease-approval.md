@@ -53,7 +53,10 @@ go in the same proposal, not separate posts.
 |---|---|---|
 | `SLACK_BOT_TOKEN` | yes | Bot User OAuth Token (`xoxb-…`) from the Slack app |
 | `SLACK_SIGNING_SECRET` | yes | Signing Secret from the Slack app's Basic Information |
-| `LEASE_GITHUB_TOKEN` | yes | Fine-grained token, see below. Not needed for the dry-run test |
+| `LEASE_GITHUB_APP_ID` | no | GitHub App ID (preferred for real issues, see below) |
+| `LEASE_GITHUB_APP_INSTALLATION_ID` | no | The app's installation ID on `turbotenant/main` |
+| `LEASE_GITHUB_APP_PRIVATE_KEY` | yes | The whole `.pem` text. Literal `\n` instead of line breaks also works |
+| `LEASE_GITHUB_TOKEN` | yes | Fine-grained token. Fallback for real issues when the app isn't set; used for test issues when it is. Not needed for the dry-run test |
 | `LEASE_APPROVER_IDS` | no | Slack user ids, comma-separated. Test: Chip `U0645F5KJCQ`. Live: Jeanne `U03CM71G34K` |
 | `LEASE_TEST_CHANNEL` | no | Where test posts go. `U0645F5KJCQ` = a DM from the bot to Chip. Replying there needs App Home → Messages Tab on, with "Allow users to send messages" checked (the manifest sets both) |
 | `LEASE_ISSUE_DRY_RUN` | no | `true` (default) until the live switch, then `false` |
@@ -61,6 +64,30 @@ go in the same proposal, not separate posts.
 
 `/admin/lease-approval-check` (Admin panel: **Check Lease Approval Setup**) shows what's
 set, what's missing and the latest proposals.
+
+### Which GitHub credentials are used
+
+| App set (all 3) | Token set | Real issues (`turbotenant/main`) | Test issues (`chiphanna-foco/jeanne-machine`) |
+|---|---|---|---|
+| yes | yes | App | Token |
+| yes | no | App | App (fails unless the app is installed there too) |
+| no | yes | Token | Token |
+| no | no | none: approvals act like a dry run | none |
+
+If only one or two app settings are set, the app is ignored and the check endpoint lists
+what's missing under `github.app_missing`. With the app set, the check also signs in as
+the app and lists the repos it can reach (`github.app.repos`, `issue_repo_reachable`).
+
+### GitHub App
+
+Created by a turbotenant org admin: Settings → Developer settings → GitHub Apps → New.
+No webhook. Repository permissions **Issues: Read and write**, **Metadata: Read**;
+organization permissions **Projects: Read and write**; nothing else. Install it on
+**Only select repositories → main**, then generate a private key (.pem). The app ID and
+installation ID aren't secret; the .pem is, and goes to Railway from Chip's Mac only.
+The server signs a 9-minute JWT with the key, swaps it for a 1-hour installation token,
+keeps that in memory and refreshes it 5 minutes before it expires (and once on a 401).
+Issues show as authored by the app (`<app-name>[bot]`). Needs `PyJWT[crypto]`.
 
 ### GitHub token
 

@@ -16,3 +16,4 @@ click>=8.1
 tenacity>=9.0
 numpy>=1.26
 pypdf>=5.0
+PyJWT[crypto]>=2.8,<3  # GitHub App JWT (RS256) for lease approvals; pulls in cryptography

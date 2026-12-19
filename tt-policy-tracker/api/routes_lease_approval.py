@@ -27,10 +27,12 @@ from sqlalchemy import select
 
 from config import settings
 from leases.slack_approval import (
-    GitHubClient,
+    GitHubAppAuth,
     LeaseApprovalService,
     SlackClient,
     approver_ids,
+    build_github_clients,
+    github_app_missing,
     issue_labels,
     verify_slack_signature,
 )
@@ -46,8 +48,9 @@ _service: LeaseApprovalService | None = None
 def get_service() -> LeaseApprovalService:
     global _service
     if _service is None:
-        gh = GitHubClient(settings.lease_github_token) if settings.lease_github_token else None
-        _service = LeaseApprovalService(async_session, SlackClient(settings.slack_bot_token), gh)
+        live, test = build_github_clients()
+        _service = LeaseApprovalService(async_session, SlackClient(settings.slack_bot_token), live,
+                                        github_test=test)
     return _service
 
 
@@ -175,6 +178,34 @@ async def lease_test_post(token: str | None = Query(default=None)):
     return await _post(SAMPLE)
 
 
+async def _github_check() -> dict:
+    """Which credentials each repo uses, and (if the app is set) what it can reach.
+    Never returns key or token values."""
+    live, test = build_github_clients()
+    missing = github_app_missing()
+    out: dict = {
+        "live_auth": live.kind if live else None,
+        "test_auth": test.kind if test else None,
+        "app_id": settings.lease_github_app_id or None,
+        "app_installation_id": settings.lease_github_app_installation_id or None,
+        "app_private_key_set": bool(settings.lease_github_app_private_key.strip()),
+        "app_missing": missing if len(missing) < 3 else [],
+        "token_set": bool(settings.lease_github_token),
+    }
+    if live is not None and isinstance(live.auth, GitHubAppAuth):
+        key_err = live.auth.key_error()
+        if key_err:
+            out["app"] = {"ok": False, "error": key_err}
+        else:
+            try:
+                repos = await live.installation_repos()
+                out["app"] = {"ok": True, "repos": repos,
+                              "issue_repo_reachable": settings.lease_issue_repo in repos}
+            except Exception as e:
+                out["app"] = {"ok": False, "error": str(e)[:200]}
+    return out
+
+
 @router.get("/admin/lease-approval-check")
 async def lease_approval_check(token: str | None = Query(default=None), limit: int = 10):
     """Config (never secret values), whether the bot can post, and recent proposals."""
@@ -184,6 +215,7 @@ async def lease_approval_check(token: str | None = Query(default=None), limit: i
         "missing": _missing_config(),
         "dry_run": settings.lease_issue_dry_run,
         "github_token_set": bool(settings.lease_github_token),
+        "github": await _github_check(),
         "live_channel": settings.lease_slack_channel,
         "test_channel": settings.lease_test_channel or None,
         "approvers": sorted(approver_ids()),
