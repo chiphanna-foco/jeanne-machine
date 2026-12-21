@@ -181,6 +181,7 @@ async def enrich_document(session: AsyncSession, raw: RawDocument) -> PolicyItem
         impact_reasoning=summary.get("impact_reasoning"),
         action_needed=summary.get("action_needed"),
         effective_date=effective_date,
+        applies_by=summary.get("applies_by"),
         published_at=raw.fetched_at,
         source_url=raw.url,
         topic_tags=summary.get("topics", []) or classification.get("topics", []),

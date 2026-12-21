@@ -59,6 +59,8 @@ SCHEMA_MIGRATIONS: list[tuple[str, str]] = [
      "ALTER TABLE policy_item ADD COLUMN IF NOT EXISTS effective_alert_sent_at TIMESTAMPTZ"),
     ("raw_document.parse_failures",
      "ALTER TABLE raw_document ADD COLUMN IF NOT EXISTS parse_failures INTEGER NOT NULL DEFAULT 0"),
+    ("policy_item.applies_by",
+     "ALTER TABLE policy_item ADD COLUMN IF NOT EXISTS applies_by TEXT"),
 ]
 
 # Result of the last migration pass, reported by /health and /admin/migrate.
@@ -214,6 +216,7 @@ def _policy_item_dict(item: "PolicyItem") -> dict:
         "topics": item.topic_tags,
         "source_url": item.source_url,
         "effective_date": item.effective_date.isoformat() if item.effective_date else None,
+        "applies_by": item.applies_by,
         "published_at": item.published_at.isoformat() if item.published_at else None,
         "discovered_at": item.discovered_at.isoformat() if item.discovered_at else None,
         "jurisdiction_id": item.jurisdiction_id,
@@ -445,6 +448,7 @@ async def get_item(item_id: int, session: AsyncSession = Depends(get_session)):
         "topics": item.topic_tags,
         "source_url": item.source_url,
         "effective_date": item.effective_date.isoformat() if item.effective_date else None,
+        "applies_by": item.applies_by,
         "published_at": item.published_at.isoformat() if item.published_at else None,
         "discovered_at": item.discovered_at.isoformat() if item.discovered_at else None,
         "jurisdiction_id": item.jurisdiction_id,

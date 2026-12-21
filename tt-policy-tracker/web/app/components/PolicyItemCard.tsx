@@ -12,6 +12,7 @@ interface PolicyItem {
   topics: string[] | null;
   source_url: string | null;
   effective_date: string | null;
+  applies_by?: "signing_date" | "lease_start_date" | "now" | "not_stated" | null;
   published_at: string | null;
   discovered_at: string | null;
   feedback?: "up" | "down" | "watching" | null;
@@ -22,6 +23,22 @@ const VOTES: { key: "up" | "down" | "watching"; emoji: string; title: string }[]
   { key: "down", emoji: "👎", title: "Noise — hide this bill" },
   { key: "watching", emoji: "👀", title: "Watching this one" },
 ];
+
+// Which leases a change covers. The devs build a different check for each.
+const APPLIES_BY: Record<string, { label: string; title: string }> = {
+  signing_date: {
+    label: "✍️ Applies by signing date",
+    title: "Covers leases signed (entered into) on or after the date",
+  },
+  lease_start_date: {
+    label: "🔑 Applies by lease start date",
+    title: "Covers leases that start on or after the date",
+  },
+  now: {
+    label: "Applies to all leases",
+    title: "Covers every lease from the date it's in law, existing leases included",
+  },
+};
 
 const IMPACT: Record<string, { color: string; bg: string; label: string }> = {
   high: { color: "#dc2626", bg: "#fef2f2", label: "HIGH" },
@@ -197,6 +214,21 @@ export function PolicyItemCard({ item }: { item: PolicyItem }) {
                 day: "numeric",
                 year: "numeric",
               })}
+            </span>
+          )}
+          {item.applies_by && APPLIES_BY[item.applies_by] && (
+            <span
+              title={APPLIES_BY[item.applies_by].title}
+              style={{
+                fontSize: 10,
+                fontWeight: 600,
+                color: "#7c3aed",
+                background: "#f5f3ff",
+                padding: "3px 8px",
+                borderRadius: 999,
+              }}
+            >
+              {APPLIES_BY[item.applies_by].label}
             </span>
           )}
           {item.discovered_at && (

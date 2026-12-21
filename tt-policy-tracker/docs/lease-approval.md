@@ -38,7 +38,13 @@ proposal stays open, so approving again retries.
 
 ```json
 {"state": "WA", "title": "Washington lease changes (Dec 2026)",
- "summary": "- *Late Rent*: 5-day grace period\n- *NEW Flood disclosure*: leases from 1/1/2027",
+ "summary": "- *Late Rent*: 5-day grace period\n- *NEW Flood disclosure*: leases signed from 1/1/2027",
+ "changes": [
+   {"clause": "Late Rent", "law": "RCW 59.18.170(2)", "in_force": "2019-07-28",
+    "applies_by": "now"},
+   {"clause": "Flood Disclosure (new)", "law": "RCW 59.18.060(13), SSB 6237",
+    "in_force": "2026-06-11", "applies_by": "signing_date", "applies_from": "2027-01-01"}
+ ],
  "questions": ["Keep tenants' 30-day notice, or move to the 20 days the law allows?"],
  "issue_body": "<the full issue, in the devs' format>",
  "test": false}
@@ -46,6 +52,25 @@ proposal stays open, so approving again retries.
 
 One proposal per state, with every change for that state (Jeanne's rule). Questions
 go in the same proposal, not separate posts.
+
+### Applies by (required for every change)
+
+The devs build a different check depending on which leases a law covers (Djordje,
+#leasing-team, 2026-12-21), so every change must say one of:
+
+| `applies_by` | Means | Typical law wording |
+|---|---|---|
+| `signing_date` | Leases signed on or after `applies_from` | "leases entered into after …", "executed or renewed after …" |
+| `lease_start_date` | Leases that start on or after `applies_from` | "tenancies commencing on or after …" |
+| `now` | Every lease from the date it's in law, existing ones included | no clause limiting it to new leases |
+
+`changes` is rendered as a "Which leases each change applies to" table at the top of
+the issue. Without `changes`, the issue body must have an "Applies by" line per change,
+or the proposal is refused (422). A signing-date law isn't covered by a lease start
+date check: a lease signed after the date can start before it (renewals, late-signed
+leases). The law scanner also records this per bill (`applies_by` on each item, with
+`not_stated` when the text doesn't settle it); a person must settle `not_stated` before
+a proposal goes out.
 
 ## Settings (Railway, service heartfelt-fulfillment)
 

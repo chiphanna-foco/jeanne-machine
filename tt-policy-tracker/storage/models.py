@@ -96,6 +96,10 @@ class PolicyItem(Base):
         Enum("inform", "monitor", "urgent", name="action_needed")
     )
     effective_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Which leases the change covers: signing_date | lease_start_date | now |
+    # not_stated (leases/applicability.py). Null for items summarized before
+    # 2026-12-21.
+    applies_by: Mapped[str | None] = mapped_column(Text)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     discovered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
