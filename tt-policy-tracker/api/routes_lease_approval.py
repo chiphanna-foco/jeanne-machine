@@ -23,6 +23,7 @@ import json
 import logging
 import urllib.parse
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from typing import Literal
@@ -33,11 +34,14 @@ from sqlalchemy import select
 from config import settings
 from leases.applicability import DATED_VALUES, changes_table, mentions_applies_by
 from leases.slack_approval import (
-    GitHubClient,
+    GitHubAppAuth,
     LeaseApprovalService,
     SlackClient,
     approver_ids,
+    build_github_clients,
+    github_app_missing,
     issue_labels,
+    safe_error,
     verify_slack_signature,
 )
 from storage.database import async_session
@@ -52,8 +56,9 @@ _service: LeaseApprovalService | None = None
 def get_service() -> LeaseApprovalService:
     global _service
     if _service is None:
-        gh = GitHubClient(settings.lease_github_token) if settings.lease_github_token else None
-        _service = LeaseApprovalService(async_session, SlackClient(settings.slack_bot_token), gh)
+        live, test = build_github_clients()
+        _service = LeaseApprovalService(async_session, SlackClient(settings.slack_bot_token), live,
+                                        github_test=test)
     return _service
 
 
@@ -76,8 +81,9 @@ async def _run(coro, what: str) -> None:
     try:
         result = await coro
         logger.info(f"lease approval {what}: {result}")
-    except Exception:
-        logger.exception(f"lease approval {what} failed")
+    except Exception as e:  # noqa: BLE001 - background task: log and move on
+        # No traceback: it can carry text we can't scrub. Type + scrubbed message only.
+        logger.error(f"lease approval {what} failed: {type(e).__name__}: {safe_error(e)}")
 
 
 @router.post("/slack/events")
@@ -226,6 +232,37 @@ async def lease_test_post(token: str | None = Query(default=None)):
     return await _post(SAMPLE)
 
 
+async def _github_check(live=None, test=None) -> dict:
+    """Which credentials each repo uses, and (if the app is set) what it can reach.
+    Uses the running service's clients (so the cached app token is reused) unless
+    clients are passed in. Never returns key or token values."""
+    if live is None and test is None:
+        svc = get_service()
+        live, test = svc.github, svc.github_test
+    missing = github_app_missing()
+    out: dict = {
+        "live_auth": live.kind if live else None,
+        "test_auth": test.kind if test else None,
+        "app_id": settings.lease_github_app_id or None,
+        "app_installation_id": settings.lease_github_app_installation_id or None,
+        "app_private_key_set": bool(settings.lease_github_app_private_key.strip()),
+        "app_missing": missing if len(missing) < 3 else [],
+        "token_set": bool(settings.lease_github_token),
+    }
+    if live is not None and isinstance(live.auth, GitHubAppAuth):
+        key_err = live.auth.key_error()
+        if key_err:
+            out["app"] = {"ok": False, "error": key_err}
+        else:
+            try:
+                repos = await live.installation_repos()
+                out["app"] = {"ok": True, "repos": repos,
+                              "issue_repo_reachable": settings.lease_issue_repo in repos}
+            except (httpx.HTTPError, RuntimeError, ValueError) as e:
+                out["app"] = {"ok": False, "error": safe_error(e, 200)}
+    return out
+
+
 @router.get("/admin/lease-approval-check")
 async def lease_approval_check(token: str | None = Query(default=None), limit: int = 10):
     """Config (never secret values), whether the bot can post, and recent proposals."""
@@ -235,6 +272,7 @@ async def lease_approval_check(token: str | None = Query(default=None), limit: i
         "missing": _missing_config(),
         "dry_run": settings.lease_issue_dry_run,
         "github_token_set": bool(settings.lease_github_token),
+        "github": await _github_check(),
         "live_channel": settings.lease_slack_channel,
         "test_channel": settings.lease_test_channel or None,
         "approvers": sorted(approver_ids()),
@@ -248,7 +286,7 @@ async def lease_approval_check(token: str | None = Query(default=None), limit: i
             auth = await SlackClient(settings.slack_bot_token).call("auth.test")
             out["slack_bot"] = {"ok": True, "user": auth.get("user"), "team": auth.get("team")}
         except Exception as e:
-            out["slack_bot"] = {"ok": False, "error": str(e)[:200]}
+            out["slack_bot"] = {"ok": False, "error": safe_error(e, 200)}
     async with async_session() as s:
         rows = (await s.execute(select(LeaseProposal).order_by(LeaseProposal.id.desc())
                                 .limit(min(limit, 50)))).scalars().all()
