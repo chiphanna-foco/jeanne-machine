@@ -5,7 +5,10 @@ Slack calls (signed with SLACK_SIGNING_SECRET, no other auth):
   POST /slack/interactions  Interactivity: the Approve / Request changes buttons
 
 Callers that make proposals (X-Jeanne-Key, like the rest of /api/*):
-  POST /api/lease-proposals     {state, title, summary, issue_body, questions?, test?}
+  POST /api/lease-proposals     {state, title, summary, issue_body, changes?, questions?, test?}
+                                Every change must say what it applies by (signing date,
+                                lease start date or now): pass `changes`, or write an
+                                "Applies by" line per change in issue_body.
 
 Admin (?token=ADMIN_TOKEN; GET, so .github/workflows/admin.yml can call them):
   GET /admin/lease-approval-check     what's configured, what's missing, recent proposals
@@ -22,10 +25,13 @@ import urllib.parse
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 
 from config import settings
+from leases.applicability import DATED_VALUES, changes_table, mentions_applies_by
 from leases.slack_approval import (
     GitHubClient,
     LeaseApprovalService,
@@ -103,13 +109,51 @@ async def slack_interactions(request: Request, background: BackgroundTasks):
     return JSONResponse({})
 
 
+class ChangeIn(BaseModel):
+    """One change in the batch, for the "which leases" table that leads the issue."""
+
+    clause: str = Field(..., description="Clause or template title, e.g. Flood Disclosure (new)")
+    law: str = Field(..., description="Citation, e.g. RCW 59.18.060(13), SSB 6237")
+    in_force: str = Field(..., description="When the law took or takes effect, e.g. 2026-06-11")
+    applies_by: Literal["signing_date", "lease_start_date", "now"] = Field(
+        ..., description="signing_date: leases signed on/after applies_from. lease_start_date: "
+                         "leases starting on/after applies_from. now: every lease, existing included")
+    applies_from: str | None = Field(
+        default=None, description="Required for signing_date / lease_start_date, e.g. 2027-01-01")
+
+    @model_validator(mode="after")
+    def _date_when_needed(self):
+        if self.applies_by in DATED_VALUES and not (self.applies_from or "").strip():
+            raise ValueError(f"{self.clause}: applies_by={self.applies_by} needs applies_from")
+        return self
+
+
 class ProposalIn(BaseModel):
     state: str = Field(..., description="Two-letter state or state name, e.g. WA")
     title: str = Field(..., description="GitHub issue title")
     summary: str = Field(..., description="Short Slack summary: one bullet per change")
     issue_body: str = Field(..., description="Full GitHub issue body, markdown, devs' format")
+    changes: list[ChangeIn] = Field(
+        default_factory=list,
+        description="One entry per change. Rendered as a table at the top of the issue")
     questions: list[str] = Field(default_factory=list, description="Open questions for Jeanne")
     test: bool = Field(default=False, description="Post to LEASE_TEST_CHANNEL; issue goes to the test repo")
+
+    @model_validator(mode="after")
+    def _says_what_it_applies_by(self):
+        # The devs need this for every change (Djordje, #leasing-team, 2026-12-21).
+        if not self.changes and not mentions_applies_by(self.issue_body):
+            raise ValueError(
+                "say which leases each change applies to: pass `changes` (applies_by = "
+                "signing_date, lease_start_date or now), or add an \"Applies by\" line "
+                "per change to issue_body")
+        return self
+
+    def full_issue_body(self) -> str:
+        if not self.changes:
+            return self.issue_body
+        table = changes_table([c.model_dump() for c in self.changes])
+        return f"{table}\n\n{self.issue_body.lstrip()}"
 
 
 def _missing_config() -> list[str]:
@@ -133,7 +177,7 @@ async def _post(p: ProposalIn) -> dict:
     if p.test and channel == settings.lease_slack_channel:
         raise HTTPException(status_code=400, detail="test posts can't go to the live lease channel")
     prop = await get_service().create_and_post(
-        state=p.state, title=p.title, summary=p.summary, issue_body=p.issue_body,
+        state=p.state, title=p.title, summary=p.summary, issue_body=p.full_issue_body(),
         questions=p.questions, channel=channel, is_test=p.test)
     return {"ok": True, "id": prop.id, "channel": prop.slack_channel, "ts": prop.slack_ts,
             "status": prop.status}
@@ -149,7 +193,7 @@ SAMPLE = ProposalIn(
     title="[TEST] Testland lease changes (approval flow test, not a real change)",
     summary=("This is a *test* of the lease approval flow. Nothing here is a real change.\n"
              "- *Late Rent*: grace period goes from 3 to 5 days (made-up law)\n"
-             "- *NEW Sample Disclosure*: add a one-line disclosure for leases starting 2027-01-01"),
+             "- *NEW Sample Disclosure*: add a one-line disclosure for leases signed from 2027-01-01"),
     questions=["Should tenants keep 30 days' notice, or move to the 20 the (made-up) law allows?"],
     issue_body=(
         "## Testland lease changes (TEST)\n\n"
@@ -158,11 +202,18 @@ SAMPLE = ProposalIn(
         "- **When it shows:** every Testland lease\n"
         "- **Current wording:** \"Rent is late after 3 days.\"\n"
         "- **New wording:** \"Rent is late after 5 days.\"\n"
-        "- **Effective:** leases starting 2027-01-01 or later\n\n"
+        "- **Applies by:** lease start date (leases starting 2027-01-01 or later)\n\n"
         "### 2. NEW Sample Disclosure (Testland)\n"
         "- **When it shows:** every Testland lease\n"
         "- **New wording:** \"This is a sample disclosure.\"\n"
+        "- **Applies by:** signing date (leases signed 2027-01-01 or later)\n"
         "- **Builder question:** none\n"),
+    changes=[
+        ChangeIn(clause="Late Rent", law="Testland Code 1.1 (made up)", in_force="2027-01-01",
+                 applies_by="lease_start_date", applies_from="2027-01-01"),
+        ChangeIn(clause="Sample Disclosure (new)", law="Testland Code 2.2 (made up)",
+                 in_force="2026-07-01", applies_by="signing_date", applies_from="2027-01-01"),
+    ],
     test=True,
 )
 
