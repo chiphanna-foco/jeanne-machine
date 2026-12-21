@@ -23,6 +23,17 @@ on:
         required: false
         default: ''
         type: string
+      method:
+        description: 'GET (default) or POST'
+        required: false
+        default: 'GET'
+        type: choice
+        options: [GET, POST]
+      body:
+        description: 'POST only: JSON request body (e.g. a lease proposal for api/lease-proposals)'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   call:
@@ -38,6 +49,8 @@ jobs:
           JEANNE_API_KEY: ${{ secrets.JEANNE_API_KEY }}
           ADMIN_PATH: ${{ inputs.path }}
           ADMIN_QUERY: ${{ inputs.query }}
+          ADMIN_METHOD: ${{ inputs.method }}
+          ADMIN_BODY: ${{ inputs.body }}
         run: |
           set -euo pipefail
 
@@ -58,10 +71,23 @@ jobs:
 
           # Log a token-free version of the request. (GitHub also auto-masks the
           # secret value in logs, but we avoid printing it at all.)
-          echo "GET ${base}/${path}?${ADMIN_QUERY:-}"
+          method="${ADMIN_METHOD:-GET}"
+          echo "${method} ${base}/${path}?${ADMIN_QUERY:-}"
           echo "--------------------------------------------------------"
 
-          code=$(curl -sS --max-time 280 -H "X-Jeanne-Key: ${JEANNE_API_KEY:-}" -w '%{http_code}' -o resp.body "$url" || echo "000")
+          if [ "${method}" = "POST" ]; then
+            # Body goes through a file so quotes and newlines in the JSON survive.
+            printf '%s' "${ADMIN_BODY:-}" > req.json
+            if ! jq -e . req.json >/dev/null; then
+              echo "::error::body is not valid JSON."
+              exit 1
+            fi
+            code=$(curl -sS --max-time 280 -X POST -H "Content-Type: application/json" \
+              -H "X-Jeanne-Key: ${JEANNE_API_KEY:-}" --data-binary @req.json \
+              -w '%{http_code}' -o resp.body "$url" || echo "000")
+          else
+            code=$(curl -sS --max-time 280 -H "X-Jeanne-Key: ${JEANNE_API_KEY:-}" -w '%{http_code}' -o resp.body "$url" || echo "000")
+          fi
           echo "HTTP_STATUS=${code}"
           echo "--------------------- response body --------------------"
           if command -v jq >/dev/null 2>&1; then
