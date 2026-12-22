@@ -1,4 +1,4 @@
-"""Model settings for Sonnet 5.5 / Opus 5.5, citation checks, pair order,
+"""Model settings for Sonnet 5.5 / Opus 5.6, citation checks, pair order,
 and funding-only bills. No DB and no network: the SDK client is mocked.
 """
 
@@ -58,8 +58,8 @@ def _patch_client(monkeypatch, module, reply):
 def test_default_models_and_env_overrides(monkeypatch):
     assert settings.classifier_model == "claude-haiku-4-5-20251001"  # unchanged
     assert settings.summarizer_model == "claude-sonnet-5-5"
-    assert settings.law_synth_model == "claude-opus-5-5"
-    assert settings.drafter_model == "claude-opus-5-5"
+    assert settings.law_synth_model == "claude-opus-5-6"
+    assert settings.drafter_model == "claude-opus-5-6"
     monkeypatch.setenv("LAW_SYNTH_MODEL", "claude-opus-5")
     monkeypatch.setenv("DRAFTER_MODEL", "claude-sonnet-5-5")
     monkeypatch.setenv("SUMMARIZER_MODEL", "claude-sonnet-5")
@@ -87,7 +87,7 @@ async def test_summarizer_request_shape_and_reads_text_after_thinking(monkeypatc
     assert result["title"] == "t"
 
 
-@pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal"])
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal", "schema_enforcement_failed"])
 async def test_summarizer_incomplete_answer_is_a_failure(monkeypatch, stop_reason):
     create = _patch_client(monkeypatch, summarizer, _reply(SUMMARY, stop_reason=stop_reason))
     with pytest.raises(EnrichmentParseError, match=f"stop_reason={stop_reason}"):
@@ -185,7 +185,7 @@ async def test_law_synthesizer_uses_opus_high_effort(monkeypatch):
     snap = await law_synthesizer.synthesize_law_snapshot(_synth_session(), 1, "security_deposit", [_item(1)])
 
     kw = create.await_args.kwargs
-    assert kw["model"] == "claude-opus-5-5"
+    assert kw["model"] == "claude-opus-5-6"
     assert kw["output_config"] == {"effort": "high"}
     assert kw["max_tokens"] >= 16000
     assert "thinking" not in kw and "temperature" not in kw
@@ -209,7 +209,7 @@ async def test_content_drafter_uses_opus_high_effort(monkeypatch):
     draft = await content_drafter.generate_blog_draft(session, item)
 
     kw = create.await_args.kwargs
-    assert kw["model"] == "claude-opus-5-5"
+    assert kw["model"] == "claude-opus-5-6"
     assert kw["output_config"] == {"effort": "high"}
     assert "temperature" not in kw
     assert draft is not None

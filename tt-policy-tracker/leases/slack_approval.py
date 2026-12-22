@@ -772,5 +772,7 @@ async def redraft_with_claude(p: LeaseProposal, feedback: str) -> dict:
     return await create_json(
         "lease_redraft", schema=REDRAFT_SCHEMA, model=settings.drafter_model,
         max_tokens=settings.drafter_max_tokens,
+        # Opus can think for minutes; the client-wide 120 s is sized for Haiku and Sonnet.
+        timeout=600,
         messages=[{"role": "user", "content": prompt}],
     )
