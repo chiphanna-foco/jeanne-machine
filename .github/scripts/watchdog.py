@@ -73,7 +73,13 @@ STALENESS_HOURS = {
 
 # admin.yml and co-verify.yml are deliberately absent: both are on-demand, so
 # "hasn't run lately" is their normal state. Their failures are still caught by
-# the failed-run check below.
+# the failed-run check below, except admin.yml runs from a branch.
+
+# An admin.yml run from any branch but this one is someone testing a change to
+# the workflow, and a test may expect an HTTP error (Dec 21, 2026: an empty POST
+# that was meant to return 422 was posted to Slack as a failure).
+ADMIN_WORKFLOW_PATH = ".github/workflows/admin.yml"
+DEFAULT_BRANCH = "main"
 
 FAILING_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 
@@ -129,6 +135,15 @@ def runner_never_assigned(repo: str, run_id: int, token: str) -> bool:
     return bool(jobs) and all(not job.get("runner_name") for job in jobs)
 
 
+def is_admin_branch_test(run: dict) -> bool:
+    """True for an admin.yml run dispatched from a branch other than main."""
+    return (
+        run.get("path") == ADMIN_WORKFLOW_PATH
+        and run.get("event") == "workflow_dispatch"
+        and run.get("head_branch") not in (None, DEFAULT_BRANCH)
+    )
+
+
 def collect_failed_runs(repo: str, token: str, self_run_id: str) -> list[dict]:
     cutoff = now() - timedelta(hours=LOOKBACK_HOURS)
     runs = gh_get(f"/repos/{repo}/actions/runs", token, per_page=100).get(
@@ -144,6 +159,9 @@ def collect_failed_runs(repo: str, token: str, self_run_id: str) -> list[dict]:
         if parse_ts(run["created_at"]) < cutoff:
             continue
         if str(run.get("id")) == str(self_run_id):
+            continue
+        if is_admin_branch_test(run):
+            print(f"  skipped: admin test #{run['id']} on {run['head_branch']}")
             continue
         failures.append(
             {
