@@ -35,6 +35,7 @@ gh workflow run admin.yml -f path="admin/<endpoint>" -f query="<key=val&key=val 
 gh run list --workflow=admin.yml -L 1                      # get the run id / status
 gh run view <run-id> --log | sed -n '/response body/,/----/p'  # read the response
 ```
+For a POST (e.g. `api/lease-proposals`), add `-f method=POST -f body='<json>'`; the runner sends `X-Jeanne-Key`. To try a workflow change before it's on main, dispatch through the REST API with `ref` set to your branch (`gh workflow run` needs GraphQL, which this sandbox lacks).
 `gh run watch <run-id> --exit-status` blocks until the run finishes. The token is injected from the `ADMIN_TOKEN` repo secret — never pass it in `query`, and never print it.
 
 **Setup:** none needed — reuses the existing `ADMIN_TOKEN` and `API_BASE_URL` repo secrets that already power the cron workflows.
