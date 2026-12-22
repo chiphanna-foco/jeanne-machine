@@ -81,8 +81,9 @@ async def create_message(**kwargs):
         raise EnrichmentAPIError("sdk", type(e).__name__) from e
 
 
-# Stop reasons that mean the answer is missing or cut off.
-FAILED_STOP_REASONS = {"max_tokens", "refusal"}
+# Stop reasons that mean the answer is missing, cut off, or not in the schema's shape.
+# Opus 5.6 can stop with schema_enforcement_failed (HTTP 200); sending it again can work.
+FAILED_STOP_REASONS = {"max_tokens", "refusal", "schema_enforcement_failed"}
 
 
 def response_text(response) -> str:

@@ -126,13 +126,13 @@ class Settings(BaseSettings):
     summarizer_effort: str = "medium"
     # Was 600. Raised so the JSON answer cannot be cut short.
     summarizer_max_tokens: int = 2000
-    # Opus 5.5: thinking cannot be disabled; effort is the only control
+    # Opus 5.6: thinking cannot be disabled; effort is the only control
     # (default medium). Thinking tokens bill as output and count against
     # max_tokens, so max_tokens is set well above the visible answer size.
-    law_synth_model: str = "claude-opus-5-5"
+    law_synth_model: str = "claude-opus-5-6"
     law_synth_effort: str = "high"
     law_synth_max_tokens: int = 16000
-    drafter_model: str = "claude-opus-5-5"
+    drafter_model: str = "claude-opus-5-6"
     drafter_effort: str = "high"
     drafter_max_tokens: int = 16000
 
