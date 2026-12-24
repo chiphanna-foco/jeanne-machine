@@ -55,7 +55,8 @@ Now (`leases/inbox.py`):
 - If the sweep stops working for 20 minutes, `/health` shows `lease_inbox.ok: false`
   and the hourly GitHub watchdog posts to #chip-ai.
 
-`/admin/lease-inbox` (Admin panel: **Jeanne's Lease Messages**) lists each message, what
+`/admin/lease-inbox/test-alert` (Admin panel: **Test Jeanne Alert**) proves the DM to Chip
+works. `/admin/lease-inbox` (Admin panel: **Jeanne's Lease Messages**) lists each message, what
 was done with it and when Chip was told. It returns message text, so don't call it through
 `admin.yml` (this repo's Actions logs are public); use `/api/lease-inbox` with
 `X-Jeanne-Key`. `POST /api/lease-proposals/{id}/redraft-preview` with `{"reply": "..."}`

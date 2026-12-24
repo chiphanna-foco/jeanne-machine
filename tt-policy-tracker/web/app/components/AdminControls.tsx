@@ -275,6 +275,14 @@ const ACTIONS: Action[] = [
     view: true,
   },
   {
+    key: "lease-test-alert",
+    label: "Test Jeanne Alert",
+    description: "Send Chip a test DM the same way the bot reports what Jeanne posts. Run it after changing LEASE_ALERT_CHANNEL or the Slack app.",
+    path: "/admin/lease-inbox/test-alert",
+    icon: "🔔",
+    view: true,
+  },
+  {
     key: "lease-test-post",
     label: "Post Test Lease Proposal",
     description: "Post a made-up TEST proposal to the lease test channel (never #legal-lease-updates). Approve it there to test the flow; a test issue goes to jeanne-machine, not turbotenant/main.",

@@ -352,3 +352,19 @@ def test_watchdog_reads_lease_inbox_health(monkeypatch):
     assert "may not be reading" in health({"lease_inbox": {"ok": False}})[0]["detail"]
     assert "may not be reading" in health({"status": "ok"})[0]["detail"]  # the field went missing
     assert "unreachable" in health(OSError("down"))[0]["detail"]
+
+
+async def test_test_alert_reports_a_failed_send(rig, monkeypatch):
+    from fastapi import HTTPException
+
+    from api import routes_lease_approval as routes
+
+    svc, slack, _ = rig
+    monkeypatch.setattr(routes, "get_service", lambda: svc)
+    monkeypatch.setattr(settings, "admin_token", "t")
+    assert (await routes.lease_test_alert(token="t"))["ok"]
+    assert any("Test alert" in t for t in slack.to("U_CHIP"))
+    slack.fail.add(("chat.postMessage", "U_CHIP"))
+    with pytest.raises(HTTPException) as e:
+        await routes.lease_test_alert(token="t")
+    assert e.value.status_code == 502

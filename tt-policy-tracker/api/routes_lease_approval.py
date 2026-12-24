@@ -17,6 +17,7 @@ Admin (?token=ADMIN_TOKEN; GET, so .github/workflows/admin.yml can call them):
                                       (sweep=true re-reads Slack first)
                                       Don't call it through admin.yml: it returns message
                                       text, and this repo's Actions logs are public.
+  GET /admin/lease-inbox/test-alert   send Chip a test alert through the real path
   GET /api/lease-inbox                the same list, for callers with X-Jeanne-Key
   POST /api/lease-proposals/{id}/redraft-preview   {reply}: try a reply; posts nothing
 
@@ -316,6 +317,20 @@ async def lease_inbox_admin(token: str | None = Query(default=None), limit: int 
     if not _admin_ok(token):
         raise HTTPException(status_code=401, detail="bad token")
     return await _inbox(limit, sweep)
+
+
+@router.get("/admin/lease-inbox/test-alert")
+async def lease_test_alert(token: str | None = Query(default=None)):
+    """Send Chip a test alert through the same path as the real ones."""
+    if not _admin_ok(token):
+        raise HTTPException(status_code=401, detail="bad token")
+    inbox = get_service().inbox
+    await inbox.notice("🧪 Test alert. This is how you'll hear about everything Jeanne posts "
+                       "about leases. Nothing happened; ignore this one.")
+    unsent = await inbox.flush_alerts()
+    if unsent:
+        raise HTTPException(status_code=502, detail=f"{unsent} alert(s) could not be sent")
+    return {"ok": True, "sent_to": settings.lease_alert_channel}
 
 
 @router.get("/api/lease-inbox")
