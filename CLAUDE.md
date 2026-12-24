@@ -71,7 +71,7 @@ Each cron ends with an `if: failure()` step that DMs Chip. **That step is not su
 - Per-state visibility: `/admin/stats-by-state`.
 - Per-bill audit: `/admin/audit/trace?bill=WA:HB1217`, `/admin/audit/coverage`.
 - Diagnostics: `/admin/wsl-probe` for WSL API exploration.
-- Lease-change approval in Slack: `tt-policy-tracker/docs/lease-approval.md`. Proposals via `POST /api/lease-proposals`; Jeanne approves in #legal-lease-updates (button, ✅ or "approved"); approval creates the turbotenant/main issue. Dry run until `LEASE_ISSUE_DRY_RUN=false`. Test with `/admin/lease-proposals/test-post` (never posts to the live channel).
+- Lease-change approval in Slack: `tt-policy-tracker/docs/lease-approval.md`. Proposals via `POST /api/lease-proposals`; Jeanne approves in #legal-lease-updates (button, ✅ or "approved"); approval creates the turbotenant/main issue. Dry run until `LEASE_ISSUE_DRY_RUN=false`. Test with `/admin/lease-proposals/test-post` (never posts to the live channel). Everything Jeanne posts there is recorded and DMed to Chip (`leases/inbox.py`, `/admin/lease-inbox`); `/health` `lease_inbox.ok` is watched by the watchdog. Those endpoints return message text and this repo's Actions logs are public, so read them with `X-Jeanne-Key` at `/api/lease-inbox`, not through `admin.yml`. Never add a path that ignores an approver's message without recording it.
 - Effective-date alerts: `/admin/cron-effective-alerts` (run daily) Slacks items taking effect within 90 days and marks `PolicyItem.effective_alert_sent_at` to dedupe. Add a Railway cron for it.
 
 ## Default behaviors to maintain

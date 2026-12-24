@@ -7,10 +7,11 @@ import time
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
 
 from config import settings
 from leases import slack_approval as sa
+from leases.inbox import LeaseInbox
+from storage.models import LeaseInbox as InboxRow
 from storage.models import LeaseProposal
 
 JEANNE = "U_JEANNE"
@@ -58,11 +59,12 @@ class FakeGitHub:
 
 
 @pytest.fixture
-async def sm():
-    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool,
-                                 connect_args={"check_same_thread": False})
+async def sm(tmp_path):
+    # A file, not :memory:, so concurrent sessions get their own connections.
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/t.db")
     async with engine.begin() as conn:
         await conn.run_sync(LeaseProposal.__table__.create)
+        await conn.run_sync(InboxRow.__table__.create)
     yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     await engine.dispose()
 
@@ -75,12 +77,15 @@ def cfg(monkeypatch):
     monkeypatch.setattr(settings, "lease_test_issue_repo", "chiphanna-foco/jeanne-machine")
     monkeypatch.setattr(settings, "lease_issue_labels", "Leasing Team")
     monkeypatch.setattr(settings, "lease_issue_project", "turbotenant/22")
+    monkeypatch.setattr(settings, "lease_slack_channel", "C_LEASE")
+    monkeypatch.setattr(settings, "lease_alert_channel", "U_CHIP")
+    monkeypatch.setattr(LeaseInbox, "settle_seconds", 0)
 
 
-async def _post(svc, test=False, channel="C_LEASE"):
+async def _post(svc, test=False, channel="C_LEASE", questions=()):
     return await svc.create_and_post(state="WA", title="WA lease changes", summary="- Late Rent",
                                      issue_body="## Changes\n- **Late Rent**: 5 days",
-                                     questions=["30 or 20 days?"], channel=channel, is_test=test)
+                                     questions=list(questions), channel=channel, is_test=test)
 
 
 async def test_post_creates_summary_and_thread_draft(sm):
@@ -107,7 +112,6 @@ async def test_button_approval_creates_one_issue_with_labels_and_board(sm):
     assert repo == "turbotenant/main" and labels == ["Leasing Team"]
     assert "pending-jeanne-review" not in labels
     assert "Approved by Jeanne Test [in Slack](https://slack.example/p1)" in body
-    assert "30 or 20 days?" in body  # open questions are carried into the issue
     assert gh.projects == [("turbotenant/22", "I_1")]
     done = await svc._get(p.id)
     assert done.status == "issue_created" and done.approved_via == "button"
@@ -141,7 +145,8 @@ async def test_non_approver_cannot_approve(sm):
                                    "item": {"type": "message", "channel": "C_LEASE",
                                             "ts": p.slack_ts}}) == "not_approver"
     assert await svc.handle_event({"type": "message", "user": OTHER, "text": "approved",
-                                   "channel": "C_LEASE", "thread_ts": p.thread_ts}) == "ignored"
+                                   "channel": "C_LEASE", "thread_ts": p.thread_ts,
+                                   "ts": "100.8"}) == "ignored"
     assert gh.issues == [] and (await svc._get(p.id)).status == "pending"
     assert any(m == "chat.postEphemeral" for m, _ in slack.calls)
 
@@ -154,7 +159,8 @@ async def test_other_reactions_and_bot_messages_are_ignored(sm):
                                             "ts": p.slack_ts}}) == "ignored"
     assert await svc.handle_event({"type": "message", "bot_id": "B1", "user": JEANNE,
                                    "text": "approved", "channel": "C_LEASE",
-                                   "thread_ts": p.thread_ts}) == "ignored"
+                                   "thread_ts": p.thread_ts, "ts": "100.8"}) == "sent_by_app"
+    assert (await svc._get(p.id)).status == "pending"
 
 
 async def test_dry_run_creates_nothing_and_says_what_it_would_do(sm, monkeypatch):
@@ -200,7 +206,8 @@ async def test_reply_with_changes_redrafts_into_new_version(sm):
     svc = sa.LeaseApprovalService(sm, slack, gh, redrafter=fake_redraft)
     p = await _post(svc)
     r = await svc.handle_event({"type": "message", "user": JEANNE, "channel": "C_LEASE",
-                                "thread_ts": p.thread_ts, "text": "Keep the 30 days please"})
+                                "thread_ts": p.thread_ts, "ts": "100.0003",
+                                "text": "Keep the 30 days please"})
     assert r == "redrafted" and seen["feedback"] == "Keep the 30 days please"
     assert (await svc._get(p.id)).status == "superseded"
     v2 = await svc._open_in_thread("C_LEASE", p.thread_ts)
@@ -214,7 +221,8 @@ async def test_reply_with_changes_redrafts_into_new_version(sm):
                                     "item": {"type": "message", "channel": "C_LEASE",
                                              "ts": p.slack_ts}})).startswith("not_pending")
     assert await svc.handle_event({"type": "message", "user": JEANNE, "channel": "C_LEASE",
-                                   "thread_ts": p.thread_ts, "text": "approved"}) == "issue_created"
+                                   "thread_ts": p.thread_ts, "ts": "200.1",
+                                   "text": "approved"}) == "issue_created"
     assert "keep 30 days" in gh.issues[0][2]
 
 

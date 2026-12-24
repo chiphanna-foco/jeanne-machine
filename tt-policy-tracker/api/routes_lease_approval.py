@@ -13,12 +13,19 @@ Callers that make proposals (X-Jeanne-Key, like the rest of /api/*):
 Admin (?token=ADMIN_TOKEN; GET, so .github/workflows/admin.yml can call them):
   GET /admin/lease-approval-check     what's configured, what's missing, recent proposals
   GET /admin/lease-proposals/test-post   post a TEST proposal to LEASE_TEST_CHANNEL
+  GET /admin/lease-inbox              everything Jeanne posted and what was done with it
+                                      (sweep=true re-reads Slack first)
+                                      Don't call it through admin.yml: it returns message
+                                      text, and this repo's Actions logs are public.
+  GET /api/lease-inbox                the same list, for callers with X-Jeanne-Key
+  POST /api/lease-proposals/{id}/redraft-preview   {reply}: try a reply; posts nothing
 
 Slack needs a 200 within 3 seconds, so the work runs as a background task.
 """
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import urllib.parse
@@ -41,6 +48,7 @@ from leases.slack_approval import (
     build_github_clients,
     github_app_missing,
     issue_labels,
+    redraft_with_claude,
     safe_error,
     verify_slack_signature,
 )
@@ -60,6 +68,19 @@ def get_service() -> LeaseApprovalService:
         _service = LeaseApprovalService(async_session, SlackClient(settings.slack_bot_token), live,
                                         github_test=test)
     return _service
+
+
+async def run_inbox_sweeps() -> None:
+    """Started with the API process. Does nothing until the Slack bot is configured."""
+    if settings.slack_bot_token:
+        await get_service().inbox.run_forever()
+
+
+def inbox_health() -> dict:
+    """For /health. Carries no message text."""
+    if not settings.slack_bot_token:
+        return {"ok": False, "error": "SLACK_BOT_TOKEN is not set"}
+    return get_service().inbox.health()
 
 
 def _admin_ok(token: str | None) -> bool:
@@ -263,6 +284,45 @@ async def _github_check(live=None, test=None) -> dict:
     return out
 
 
+class ReplyIn(BaseModel):
+    reply: str
+
+
+@router.post("/api/lease-proposals/{proposal_id}/redraft-preview")
+async def lease_redraft_preview(proposal_id: int, body: ReplyIn):
+    """What the redraft step would do with a reply. Changes and posts nothing."""
+    async with async_session() as s:
+        p = await s.get(LeaseProposal, proposal_id)
+    if not p:
+        raise HTTPException(status_code=404, detail="no such proposal")
+    new = await redraft_with_claude(p, body.reply)
+    diff = difflib.unified_diff(p.issue_body.splitlines(), new["issue_body"].splitlines(),
+                                "current", "redraft", lineterm="", n=0)
+    return {"posted": False, "applies": new["applies"], "answers": new["answers"],
+            "questions_still_open": new["questions"], "issue_body_diff": list(diff)}
+
+
+async def _inbox(limit: int, sweep: bool = False) -> dict:
+    out: dict = {}
+    if settings.slack_bot_token and sweep:
+        out["sweep"] = await get_service().inbox.sweep_once()
+    return {**out, "health": inbox_health(), "alerts_go_to": settings.lease_alert_channel or None,
+            "messages": await get_service().inbox.recent(limit)}
+
+
+@router.get("/admin/lease-inbox")
+async def lease_inbox_admin(token: str | None = Query(default=None), limit: int = 50,
+                            sweep: bool = False):
+    if not _admin_ok(token):
+        raise HTTPException(status_code=401, detail="bad token")
+    return await _inbox(limit, sweep)
+
+
+@router.get("/api/lease-inbox")
+async def lease_inbox_api(limit: int = 50):
+    return await _inbox(limit)
+
+
 @router.get("/admin/lease-approval-check")
 async def lease_approval_check(token: str | None = Query(default=None), limit: int = 10):
     """Config (never secret values), whether the bot can post, and recent proposals."""
@@ -273,6 +333,8 @@ async def lease_approval_check(token: str | None = Query(default=None), limit: i
         "dry_run": settings.lease_issue_dry_run,
         "github_token_set": bool(settings.lease_github_token),
         "github": await _github_check(),
+        "inbox": inbox_health(),
+        "alerts_go_to": settings.lease_alert_channel or None,
         "live_channel": settings.lease_slack_channel,
         "test_channel": settings.lease_test_channel or None,
         "approvers": sorted(approver_ids()),
