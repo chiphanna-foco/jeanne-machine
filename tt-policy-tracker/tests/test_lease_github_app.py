@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 from api import routes_lease_approval as routes
 from config import settings
 from leases import slack_approval as sa
-from storage.models import LeaseProposal
+from storage.models import LeaseInbox, LeaseProposal
 from tests.test_lease_approval import JEANNE, FakeGitHub, FakeSlack
 
 APP_ID = "123456"
@@ -284,6 +284,7 @@ async def sm():
                                  connect_args={"check_same_thread": False})
     async with engine.begin() as conn:
         await conn.run_sync(LeaseProposal.__table__.create)
+        await conn.run_sync(LeaseInbox.__table__.create)
     yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     await engine.dispose()
 

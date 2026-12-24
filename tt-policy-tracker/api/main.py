@@ -61,6 +61,12 @@ SCHEMA_MIGRATIONS: list[tuple[str, str]] = [
      "ALTER TABLE raw_document ADD COLUMN IF NOT EXISTS parse_failures INTEGER NOT NULL DEFAULT 0"),
     ("policy_item.applies_by",
      "ALTER TABLE policy_item ADD COLUMN IF NOT EXISTS applies_by TEXT"),
+    ("lease_proposal.answers",
+     "ALTER TABLE lease_proposal ADD COLUMN IF NOT EXISTS answers JSON"),
+    ("lease_proposal.held_approval",
+     "ALTER TABLE lease_proposal ADD COLUMN IF NOT EXISTS held_approval JSON"),
+    ("lease_proposal.status_at",
+     "ALTER TABLE lease_proposal ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ"),
 ]
 
 # Result of the last migration pass, reported by /health and /admin/migrate.
@@ -141,8 +147,11 @@ async def lifespan(app: FastAPI):
     # Heartbeats this process's runs into pipeline_run, and resumes a daily
     # run that a redeploy killed in the previous process.
     supervisor = asyncio.create_task(_run_supervisor())
+    # Re-reads the lease channel every 5 minutes for anything Slack's events missed.
+    lease_sweeps = asyncio.create_task(run_inbox_sweeps())
     yield
     supervisor.cancel()
+    lease_sweeps.cancel()
 
 
 app = FastAPI(
@@ -165,7 +174,11 @@ from api.routes_items_drafts import install_api_key_guard, router as items_draft
 install_api_key_guard(app)  # X-Jeanne-Key on /api/*; /health and /admin/* unchanged
 app.include_router(items_drafts_router)
 
-from api.routes_lease_approval import router as lease_approval_router  # noqa: E402
+from api.routes_lease_approval import (  # noqa: E402
+    inbox_health,
+    router as lease_approval_router,
+    run_inbox_sweeps,
+)
 
 app.include_router(lease_approval_router)  # /slack/*, /api/lease-proposals, /admin/lease-*
 
@@ -189,6 +202,8 @@ async def health():
         "anthropic_key_configured": bool(settings.anthropic_api_key),
         # False means the DB is missing a column the code reads; runs will fail.
         "schema_ok": _migration_status["ok"],
+        # ok=false means Jeanne's lease messages may be going unread (leases/inbox.py).
+        "lease_inbox": inbox_health(),
     }
 
 

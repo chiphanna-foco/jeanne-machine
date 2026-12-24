@@ -401,6 +401,32 @@ class PipelineRun(Base):
     result: Mapped[dict | None] = mapped_column(JSON)
 
 
+class LeaseInbox(Base):
+    """Everything a lease approver posts in Slack, and every alert sent to Chip.
+
+    See leases/inbox.py. ``outcome`` NULL = not handled yet; ``alerted_at``
+    NULL = Chip not told yet. Both are retried by the sweep.
+    """
+
+    __tablename__ = "lease_inbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)  # message|edit|reaction|notice|marker
+    channel: Mapped[str | None] = mapped_column(Text)
+    ts: Mapped[str | None] = mapped_column(Text)
+    thread_ts: Mapped[str | None] = mapped_column(Text)
+    user_id: Mapped[str | None] = mapped_column(Text)
+    text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source: Mapped[str] = mapped_column(Text, nullable=False)  # event|sweep|bot
+    proposal_id: Mapped[int | None] = mapped_column(Integer)
+    outcome: Mapped[str | None] = mapped_column(Text)
+    alerted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class LeaseProposal(Base):
     """One state's batch of proposed lease changes, waiting on Jeanne in Slack.
 
@@ -432,6 +458,12 @@ class LeaseProposal(Base):
     slack_ts: Mapped[str | None] = mapped_column(Text)
     thread_ts: Mapped[str | None] = mapped_column(Text)
     is_test: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Questions already answered: [{"question": ..., "answer": ...}], carried across versions.
+    answers: Mapped[list | None] = mapped_column(JSON)
+    # An approval that arrived while a message was still being read: {"user", "via"}.
+    # It goes ahead only if that message turns out not to change the draft.
+    held_approval: Mapped[dict | None] = mapped_column(JSON)
+    status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     approved_by: Mapped[str | None] = mapped_column(Text)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     approved_via: Mapped[str | None] = mapped_column(Text)

@@ -167,6 +167,9 @@ class Settings(BaseSettings):
     lease_test_channel: str = ""
     # Slack user ids whose click / ✅ / reply counts. Comma-separated. Empty = nobody.
     lease_approver_ids: str = ""
+    # Who is told about everything an approver posts, every approval and every
+    # failure (leases/inbox.py). A user id means a DM from the bot. Default: Chip.
+    lease_alert_channel: str = "U0645F5KJCQ"
     # Where approved proposals become issues. Issue creation is a DRY RUN until
     # LEASE_ISSUE_DRY_RUN=false: the thread says what would have been created.
     lease_issue_repo: str = "turbotenant/main"

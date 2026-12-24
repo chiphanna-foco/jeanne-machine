@@ -267,6 +267,14 @@ const ACTIONS: Action[] = [
     view: true,
   },
   {
+    key: "lease-inbox",
+    label: "Jeanne's Lease Messages",
+    description: "Re-reads Slack now, then lists everything Jeanne posted in #legal-lease-updates or to the bot, what the bot did with each message, and when Chip was told.",
+    path: "/admin/lease-inbox?sweep=true",
+    icon: "💬",
+    view: true,
+  },
+  {
     key: "lease-test-post",
     label: "Post Test Lease Proposal",
     description: "Post a made-up TEST proposal to the lease test channel (never #legal-lease-updates). Approve it there to test the flow; a test issue goes to jeanne-machine, not turbotenant/main.",

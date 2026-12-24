@@ -31,6 +31,9 @@ What it checks
     fired and failed is not "missed": the failed-run check already reported
     it, so it is not reported again as stale.
 
+  * LEASE INBOX: the API's /health says whether it is still reading Jeanne's
+    lease messages in Slack. If it isn't, her answers could go unseen.
+
 Alert state lives in a JSON file (--state) that the workflow persists through
 the Actions cache, so an alert fires once rather than once per hourly sweep.
 If that file is missing the script still runs, but says so in the alert: a
@@ -48,6 +51,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -70,6 +74,8 @@ STALENESS_HOURS = {
     "cron-digest.yml": 120,  # Mon + Thu 16:00 UTC -> 4d max gap, +1d slack
     "cron-weekly-full.yml": 192,  # Fri 23:00 UTC -> 7d gap, +1d slack
 }
+
+DEFAULT_API_BASE_URL = "https://jeanne-machine.up.railway.app"
 
 # admin.yml and co-verify.yml are deliberately absent: both are on-demand, so
 # "hasn't run lately" is their normal state. Their failures are still caught by
@@ -262,6 +268,37 @@ def collect_stale_crons(repo: str, token: str) -> list[dict]:
     return stale
 
 
+def collect_lease_inbox(base_url: str, attempts: int = 4, wait_s: int = 45) -> list[dict]:
+    """Alert when the API stops reading Jeanne's lease messages (leases/inbox.py).
+
+    /health is public and says whether the 5-minute Slack sweep is working. A
+    redeploy makes it unreachable for a minute or two, hence the retries.
+    """
+    detail = "API health check unreachable"
+    for attempt in range(attempts):
+        try:
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/health", headers={"User-Agent": "jeanne-machine-watchdog"}
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                inbox = json.load(resp).get("lease_inbox") or {}
+            if inbox.get("ok"):
+                return []
+            detail = f"last good read: {inbox.get('last_sweep_at') or 'none since the last restart'}"
+        except (OSError, ValueError) as exc:
+            detail = f"API health check unreachable ({type(exc).__name__})"
+        if attempt < attempts - 1:
+            time.sleep(wait_s)
+    return [
+        {
+            # One alert per day while it stays broken.
+            "key": f"lease-inbox:{now():%Y-%m-%d}",
+            "workflow": "Jeanne's lease messages",
+            "detail": f"the bot may not be reading them; {detail}",
+        }
+    ]
+
+
 def load_state(path: str | None) -> tuple[set[str], bool]:
     """Returns (already-alerted keys, state_was_missing)."""
     if not path or not os.path.exists(path):
@@ -314,7 +351,7 @@ def build_message(
 
     if stale:
         lines.append("")
-        lines.append("*Crons that look missed*")
+        lines.append("*Checks that look stopped*")
         for s in stale:
             lines.append(f"• `{s['workflow']}` — {s['detail']}")
 
@@ -395,6 +432,7 @@ def main() -> int:
 
     failures = collect_failed_runs(args.repo, gh_token, self_run_id)
     stale = collect_stale_crons(args.repo, gh_token)
+    stale += collect_lease_inbox(os.environ.get("API_BASE_URL") or DEFAULT_API_BASE_URL)
 
     new_failures = [f for f in failures if f["key"] not in seen]
     new_stale = [s for s in stale if s["key"] not in seen]

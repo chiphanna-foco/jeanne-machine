@@ -9,9 +9,13 @@ How it works
 2. Only Slack users in LEASE_APPROVER_IDS count. Any one of these approves:
    the Approve button, a ✅ / ✔️ / ☑️ reaction on the summary post, or a thread
    reply that is just "approved" (or "approve", "lgtm", "looks good", "ship it").
-3. Any other thread reply from an approver is a change request or an answer to
-   a question: Claude rewrites the draft with it and posts the new version in
-   the same thread, with its own buttons. The old version is marked replaced.
+3. Anything else an approver writes, in the thread or loose in the channel, is
+   recorded and passed to Chip (leases/inbox.py), then read as a change or an
+   answer: Claude rewrites the draft with it and posts the new version in the
+   proposal's thread, with its own buttons. The old version is marked replaced.
+   A loose channel message never counts as an approval.
+   A proposal with unanswered questions, or with a message still being read,
+   can't be approved yet; the bot says so instead of creating the issue.
 4. Approval creates the issue in LEASE_ISSUE_REPO with LEASE_ISSUE_LABELS, adds
    it to the LEASE_ISSUE_PROJECT board, and posts the link in the thread.
    While LEASE_ISSUE_DRY_RUN is true (the default) it only says what it would
@@ -26,7 +30,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import json
 import logging
 import re
 import time
@@ -38,6 +41,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from config import settings
+from leases.inbox import LeaseInbox
 from storage.models import LeaseProposal
 
 logger = logging.getLogger(__name__)
@@ -138,6 +142,10 @@ def proposal_blocks(p: LeaseProposal, approvers: set[str]) -> list[dict]:
         qs = "\n".join(f"{i}. {q}" for i, q in enumerate(p.questions, 1))
         for piece in _chunks(f"*Questions for you*\n{qs}"):
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": piece}})
+    if p.answers:
+        ans = "\n".join(f"• {a['question']}\n   → {a['answer']}" for a in p.answers)
+        for piece in _chunks(f"*Your answers so far*\n{ans}"):
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": piece}})
     blocks.append({"type": "actions", "block_id": f"lease_{p.id}", "elements": [
         {"type": "button", "action_id": APPROVE_ACTION, "value": str(p.id), "style": "primary",
          "text": {"type": "plain_text", "text": "✅ Approve: create the issue"},
@@ -149,10 +157,13 @@ def proposal_blocks(p: LeaseProposal, approvers: set[str]) -> list[dict]:
         {"type": "button", "action_id": CHANGES_ACTION, "value": str(p.id),
          "text": {"type": "plain_text", "text": "✏️ Request changes"}},
     ]})
+    answer_first = ("The questions need an answer (or \"skip\") before the issue is created. "
+                    if p.questions else "")
     who = " or ".join(f"<@{u}>" for u in sorted(approvers)) or "nobody yet (LEASE_APPROVER_IDS is empty)"
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
         f"Full draft is in the thread. Approve with the button, a ✅ reaction or a reply "
         f"saying \"approved\". Reply with any change or answer and I'll redraft. "
+        f"{answer_first}"
         f"Only {who} can approve.")}]})
     return blocks
 
@@ -173,8 +184,9 @@ def issue_body_with_footer(p: LeaseProposal, permalink: str | None,
     when = (p.approved_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
     where = f"[in Slack]({permalink})" if permalink else "in Slack"
     body = p.issue_body.rstrip()
-    if p.questions:
-        body += "\n\n## Open questions at approval\n" + "\n".join(f"- {q}" for q in p.questions)
+    if p.answers:
+        body += f"\n\n## Questions {approver_name} answered\n" + "\n".join(
+            f"- **{a['question']}** {a['answer']}" for a in p.answers)
     return (f"{body}\n\n---\nApproved by {approver_name} {where} on {when} "
             f"(version {p.version}). Drafted by Jeanne Machine.\n"
             f"<!-- lease-proposal:{p.id} -->\n")
@@ -183,13 +195,19 @@ def issue_body_with_footer(p: LeaseProposal, permalink: str | None,
 # ── Slack + GitHub clients (thin, so tests can fake them) ───────────
 
 
+# Slack's read methods ignore a JSON body, so these are sent as a form.
+_FORM_METHODS = {"conversations.history", "conversations.replies", "users.info",
+                 "chat.getPermalink"}
+
+
 class SlackClient:
     def __init__(self, token: str):
         self.token = token
 
     async def call(self, method: str, **payload: Any) -> dict:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            r = await client.post(f"{SLACK_API}/{method}", json=payload,
+            body = {"data": payload} if method in _FORM_METHODS else {"json": payload}
+            r = await client.post(f"{SLACK_API}/{method}", **body,
                                   headers={"Authorization": f"Bearer {self.token}"})
         data = r.json()
         if not data.get("ok"):
@@ -477,6 +495,7 @@ class LeaseApprovalService:
         self.github_test = github_test if github_test is not None else github
         self.redrafter = redrafter or redraft_with_claude
         self._seen_events: dict[str, float] = {}
+        self.inbox = LeaseInbox(self)
 
     # -- storage helpers
 
@@ -504,11 +523,14 @@ class LeaseApprovalService:
             res = await s.execute(update(LeaseProposal)
                                   .where(LeaseProposal.id == proposal_id,
                                          LeaseProposal.status == from_status)
-                                  .values(status=to_status, **values))
+                                  .values(status=to_status, status_at=datetime.now(timezone.utc),
+                                          **values))
             await s.commit()
             return res.rowcount == 1
 
     async def _set(self, proposal_id: int, **values) -> None:
+        if "status" in values:
+            values["status_at"] = datetime.now(timezone.utc)
         async with self.sessionmaker() as s:
             await s.execute(update(LeaseProposal).where(LeaseProposal.id == proposal_id).values(**values))
             await s.commit()
@@ -530,10 +552,12 @@ class LeaseApprovalService:
     async def create_and_post(self, *, state: str, title: str, summary: str, issue_body: str,
                               questions: list[str] | None, channel: str, is_test: bool,
                               thread_ts: str | None = None, version: int = 1,
-                              parent_id: int | None = None) -> LeaseProposal:
+                              parent_id: int | None = None,
+                              answers: list[dict] | None = None) -> LeaseProposal:
         async with self.sessionmaker() as s:
             p = LeaseProposal(state=state, title=title, summary=summary, issue_body=issue_body,
-                              questions=questions or [], status="posting", version=version,
+                              questions=questions or [], answers=answers or [],
+                              status="posting", version=version,
                               parent_id=parent_id, is_test=is_test, slack_channel=channel)
             s.add(p)
             await s.commit()
@@ -592,9 +616,40 @@ class LeaseApprovalService:
         """Approve a pending proposal. Returns what happened, for logs and tests."""
         if user not in approver_ids():
             return "not_approver"
+        p = await self._get(proposal_id)
+        if p is None or p.status not in ("pending", "redrafting"):
+            return f"not_pending:{p.status if p else 'missing'}"
+        # Read the channel once more first: something written just before the click
+        # must be in the draft, or at least read, before the issue exists.
+        try:
+            await asyncio.wait_for(self.inbox.sync(p.slack_channel), timeout=20)
+        except Exception as e:
+            logger.error(f"lease proposal {p.id}: pre-approval read failed: {safe_error(e)}")
+        p = await self._get(proposal_id)  # a redraft may have finished during that read
+        if p.status not in ("pending", "redrafting"):
+            return f"not_pending:{p.status}"
+        if p.status == "redrafting" or await self.inbox.unread_for(p):
+            await self._set(p.id, held_approval={"user": user, "via": via})
+            await self._thread_note(p, (
+                "⏳ Got your approval, but I'm still reading a message you sent before it, so "
+                "nothing is created yet. If it changes the draft, I'll post a new version for you "
+                "to approve. If not, I'll go ahead with this one."))
+            return "held_reading"
+        if p.questions:
+            qs = "\n".join(f"{i}. {q}" for i, q in enumerate(p.questions, 1))
+            await self._thread_note(p, (
+                f"⏸️ Almost there. These need an answer before I create the issue:\n{qs}\n"
+                "Answer here in any form, for example \"1. yes, 2. 21 days\". To leave one to the "
+                "devs, say \"skip 2\". I'll post a final version for you to approve."))
+            await self.inbox.notice(
+                f"⏸️ {p.state}: <@{user}> approved, but {len(p.questions)} question(s) are "
+                "unanswered. No issue yet; the bot asked for the answers in the thread.",
+                is_test=p.is_test)
+            return "held_questions"
         now = datetime.now(timezone.utc)
         if not await self._claim(proposal_id, "pending", "creating",
-                                 approved_by=user, approved_at=now, approved_via=via):
+                                 approved_by=user, approved_at=now, approved_via=via,
+                                 held_approval=None):
             p = await self._get(proposal_id)
             return f"not_pending:{p.status if p else 'missing'}"
         p = await self._get(proposal_id)
@@ -615,6 +670,7 @@ class LeaseApprovalService:
                 f"{note}.\nWould have created *{p.title}* in `{repo}` with labels "
                 f"{', '.join(f'`{lbl}`' for lbl in labels) or 'none'}"
                 f"{f' on board `{project}`' if project else ''}. {how}"))
+            await self.inbox.notice(f"{p.state}: {note}", is_test=p.is_test)
             return "dry_run"
 
         try:
@@ -625,6 +681,8 @@ class LeaseApprovalService:
             await self._thread_note(p, (
                 f"⚠️ Approved by <@{user}>, but the GitHub issue could not be created: "
                 f"{safe_error(e)}\nNothing was made. Approve again to retry."))
+            await self.inbox.notice(f"🔴 {p.state}: <@{user}> approved, but the GitHub issue could "
+                                    f"not be created: {safe_error(e)}", is_test=p.is_test)
             return "github_error"
 
         url = issue.get("html_url")
@@ -641,33 +699,70 @@ class LeaseApprovalService:
         note = f"✅ Approved by <@{user}> → <{url}|issue #{issue.get('number')}>"
         await self._close_post(p, note)
         await self._thread_note(p, f"{note}.{board_note}")
+        await self.inbox.notice(f"{p.state}: {note}.{board_note}", is_test=p.is_test)
         return "issue_created"
+
+    async def resume_held(self, proposal_id: int) -> None:
+        """Go ahead with an approval that was waiting on a message, now that it's read.
+        Only if the draft is still the exact version that was approved."""
+        p = await self._get(proposal_id)
+        if p and p.held_approval and p.status == "pending" and not await self.inbox.unread_for(p):
+            held = p.held_approval
+            await self._set(p.id, held_approval=None)
+            await self.approve(p.id, held["user"], held["via"])
 
     # -- changes
 
-    async def request_changes(self, proposal_id: int, user: str, feedback: str) -> str:
+    async def request_changes(self, proposal_id: int, user: str, feedback: str,
+                              loose: bool = False) -> str:
+        """Work an approver's message into the draft. ``loose`` = written outside the
+        proposal's thread, so it may be about something else."""
         if user not in approver_ids():
             return "not_approver"
         if not await self._claim(proposal_id, "pending", "redrafting"):
             p = await self._get(proposal_id)
             return f"not_pending:{p.status if p else 'missing'}"
         p = await self._get(proposal_id)
-        await self._thread_note(p, "✏️ Got it. Redrafting with your note; the new version will "
-                                   "show up here in a minute or two.")
+        if loose:
+            feedback = ("(Posted in the channel, not in this proposal's thread, so it may be about "
+                        f"something else.)\n{feedback}")
+        else:
+            await self._thread_note(p, "✏️ Got it. If this changes the draft, the new version will "
+                                       "show up here in a minute or two.")
         try:
             new = await self.redrafter(p, feedback)
+            if new.get("applies", True):
+                # Post the new version before retiring this one, so a failure in
+                # between never leaves the thread with nothing to approve.
+                await self.create_and_post(
+                    state=p.state, title=new.get("title") or p.title, summary=new["summary"],
+                    issue_body=new["issue_body"], questions=new.get("questions") or [],
+                    answers=(p.answers or []) + (new.get("answers") or []),
+                    channel=p.slack_channel, is_test=p.is_test, thread_ts=p.thread_ts,
+                    version=p.version + 1, parent_id=p.id)
         except Exception as e:
-            await self._set(p.id, status="pending", last_error=f"redraft: {safe_error(e, 400)}")
+            # A held approval must not go through on a draft her message never reached.
+            await self._set(p.id, status="pending", held_approval=None,
+                            last_error=f"redraft: {safe_error(e, 400)}")
             await self._thread_note(p, f"⚠️ The redraft failed ({safe_error(e, 200)}). This version "
                                        f"is still open; reply again or approve it as is.")
+            await self.inbox.notice(f"🔴 {p.state}: <@{user}>'s message could not be worked into "
+                                    f"the draft ({safe_error(e, 200)}). Version {p.version} is "
+                                    "still open without it.", is_test=p.is_test)
             return "redraft_error"
-        await self._set(p.id, status="superseded")
+        if not new.get("applies", True):
+            await self._set(p.id, status="pending")
+            if not loose:
+                await self._thread_note(p, f"That didn't change the draft, so version {p.version} "
+                                           "is still the one to approve.")
+            return "no_change"
+        await self._set(p.id, status="superseded", held_approval=None)
         await self._close_post(p, f"Replaced by version {p.version + 1} below, after <@{user}>'s note.")
-        await self.create_and_post(
-            state=p.state, title=new.get("title") or p.title, summary=new["summary"],
-            issue_body=new["issue_body"], questions=new.get("questions") or [],
-            channel=p.slack_channel, is_test=p.is_test, thread_ts=p.thread_ts,
-            version=p.version + 1, parent_id=p.id)
+        left = len(new.get("questions") or [])
+        await self.inbox.notice(
+            f"✏️ {p.state}: <@{user}>'s message became version {p.version + 1}. "
+            f"{f'{left} question(s) still open.' if left else 'No open questions; waiting for approval.'}",
+            is_test=p.is_test)
         return "redrafted"
 
     # -- Slack inputs
@@ -676,26 +771,45 @@ class LeaseApprovalService:
         etype = event.get("type")
         if etype == "reaction_added":
             item = event.get("item") or {}
-            if event.get("reaction") not in APPROVE_REACTIONS or item.get("type") != "message":
+            if item.get("type") != "message":
+                return "ignored"
+            await self.inbox.record_reaction(item.get("channel"), item.get("ts"),
+                                             event.get("user"), event.get("reaction") or "", "event")
+            await self.inbox.flush_alerts()
+            if event.get("reaction") not in APPROVE_REACTIONS:
                 return "ignored"
             p = await self._by_message(item.get("channel"), item.get("ts"))
             if not p:
                 return "ignored"
-            return await self.approve(p.id, event.get("user"), via="reaction")
+            result = await self.approve(p.id, event.get("user"), via="reaction")
+            await self.inbox.drain()
+            return result
         if etype == "message":
-            if event.get("bot_id") or event.get("subtype"):
+            msg = event.get("message") or {} if event.get("subtype") == "message_changed" else event
+            key = await self.inbox.record_message(event.get("channel"), msg, "event")
+            if not key:
                 return "ignored"
-            thread_ts = event.get("thread_ts")
-            if not thread_ts or event.get("user") not in approver_ids():
-                return "ignored"
-            p = await self._open_in_thread(event.get("channel"), thread_ts)
-            if not p:
-                return "ignored"
-            text = event.get("text") or ""
-            if is_approval_text(text):
-                return await self.approve(p.id, event["user"], via="reply")
-            return await self.request_changes(p.id, event["user"], text)
+            await self.inbox.flush_alerts()
+            await self.inbox.drain()
+            return await self.inbox.outcome(key) or "queued"
         return "ignored"
+
+    async def _explain_closed(self, proposal_id: int, user: str, result: str) -> None:
+        """A click on a closed version did nothing; say so, and where the open one is."""
+        p = await self._get(proposal_id)
+        if not p or not p.slack_channel:
+            return
+        text = "This one is already approved."
+        if result.endswith((":superseded", ":post_failed", ":posting")):
+            text = "This version isn't open any more, so nothing was created."
+            current = await self._open_in_thread(p.slack_channel, p.thread_ts)
+            if current:
+                text += (f" Please approve <{await self._permalink(current)}|version "
+                         f"{current.version}> instead.")
+        try:
+            await self.slack.call("chat.postEphemeral", channel=p.slack_channel, user=user, text=text)
+        except Exception as e:
+            logger.error(f"ephemeral failed: {safe_error(e)}")
 
     async def handle_action(self, payload: dict) -> str:
         user = (payload.get("user") or {}).get("id")
@@ -722,6 +836,9 @@ class LeaseApprovalService:
                         logger.error(f"ephemeral failed: {safe_error(e)}")
             else:
                 continue
+            if result.startswith("not_pending"):
+                await self._explain_closed(pid, user, result)
+            await self.inbox.drain()
             if result == "not_approver":
                 p = await self._get(pid)
                 if p and action.get("action_id") == APPROVE_ACTION:
@@ -741,38 +858,67 @@ REDRAFT_SCHEMA = {
     "properties": {
         "title": {"type": "string"},
         "summary": {"type": "string"},
-        "questions": {"type": "array", "items": {"type": "string"}},
         "issue_body": {"type": "string"},
+        "applies": {"type": "boolean"},
+        "answers": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"number": {"type": "integer"}, "answer": {"type": "string"}},
+            "required": ["number", "answer"], "additionalProperties": False}},
+        "new_questions": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["title", "summary", "questions", "issue_body"],
+    "required": ["applies", "title", "summary", "answers", "new_questions", "issue_body"],
     "additionalProperties": False,
 }
+
+
+def settle_questions(old: list[str], answers: list[dict], new: list[str]) -> tuple[list, list]:
+    """(still open, answered). A question leaves the list only with an answer against
+    its number, so one the model overlooks stays open instead of vanishing."""
+    by_number = {a["number"]: a["answer"].strip() for a in answers if a["answer"].strip()}
+    still_open = [q for i, q in enumerate(old, 1) if i not in by_number]
+    answered = [{"question": q, "answer": by_number[i]}
+                for i, q in enumerate(old, 1) if i in by_number]
+    return still_open + [q for q in new if q.strip()], answered
 
 
 async def redraft_with_claude(p: LeaseProposal, feedback: str) -> dict:
     from enrichment.claude_client import create_json
 
+    questions = p.questions or []
+    numbered = "\n".join(f"{i}. {q}" for i, q in enumerate(questions, 1)) or "(none)"
     prompt = (
         "You maintain a draft GitHub issue that asks TurboTenant developers to change one "
         "state's residential lease. Jeanne, the legal reviewer, replied to the draft in Slack. "
         "Apply her reply exactly: make the changes she asks for, and fold her answers to the "
-        "open questions into the draft, then remove those questions. Keep every part she did "
+        "open questions into the draft. Keep every part she did "
         "not touch word for word, including the issue's format and headings. Do not invent "
-        "legal content. If her reply leaves something unclear, keep it as a question. Every "
+        "legal content.\n"
+        "In `answers`, give one entry per open question she answered: its number and her answer, "
+        "in her words where possible. Leave out any question she did not answer. If she says to "
+        "skip a question or leave it to the devs, answer it \"Left to the dev team\".\n"
+        "In `new_questions`, add a short follow-up only when her reply leaves something the devs "
+        "can't build without; otherwise return an empty list.\n"
+        "Set `applies` to false when her reply neither changes the draft nor answers an open "
+        "question, for example thanks, small talk, a different topic, or something the draft "
+        "already says. Then return the draft as it is.\n"
+        "Every "
         "change must keep saying which leases it applies to (\"Applies by\": signing date, "
         "lease start date, or now for every lease); if her reply changes that, update both the "
         "change and the \"Which leases each change applies to\" table.\n\n"
         f"<title>{p.title}</title>\n<summary>{p.summary}</summary>\n"
-        f"<questions>{json.dumps(p.questions or [])}</questions>\n"
+        f"<open_questions>\n{numbered}\n</open_questions>\n"
         f"<issue_body>{p.issue_body}</issue_body>\n\n"
         f"<jeanne_reply>{feedback}</jeanne_reply>\n\n"
-        "Return the updated title, summary (short, for Slack), questions (still open) and "
-        "issue_body (GitHub markdown)."
+        "Return applies, answers, new_questions, and the updated title, summary (short, for "
+        "Slack) and issue_body (GitHub markdown)."
     )
-    return await create_json(
+    new = await create_json(
         "lease_redraft", schema=REDRAFT_SCHEMA, model=settings.drafter_model,
         max_tokens=settings.drafter_max_tokens,
         # Opus can think for minutes; the client-wide 120 s is sized for Haiku and Sonnet.
         timeout=600,
         messages=[{"role": "user", "content": prompt}],
     )
+    new["questions"], new["answers"] = settle_questions(
+        questions, new["answers"], new["new_questions"])
+    return new

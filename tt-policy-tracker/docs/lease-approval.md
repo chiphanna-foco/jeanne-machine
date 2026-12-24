@@ -12,17 +12,24 @@ post's thread.
 
 - **Approve**: the ✅ Approve button, a ✅ reaction on the post, or a thread reply
   that is just "approved" (also "approve", "lgtm", "looks good", "ship it").
-- **Change or answer**: any other thread reply. Claude rewrites the draft with it and
-  posts version 2 in the same thread, with its own buttons. The old post is marked
-  replaced, and approving it does nothing.
+- **Change or answer**: anything else, in the post's thread or loose in the channel.
+  Claude rewrites the draft with it and posts version 2 in the post's thread, with its
+  own buttons. The old post is marked replaced, and approving it does nothing. A message
+  that isn't about the draft leaves it as it was.
+- **Questions first**: a proposal with open questions can't be approved. The bot lists
+  what still needs an answer; "skip 2" leaves that one to the devs. A question closes
+  only with an answer recorded against it, and the answers go in the issue.
+- **Loose messages** never approve anything. If several proposals are open, the bot asks
+  which one is meant. An approval that arrives while a message is still being read waits
+  for it, and goes ahead only if the draft didn't change.
 - Only users in `LEASE_APPROVER_IDS` count. Anyone else gets a private "only the lease
   approvers can approve this" note.
 
 On approval the issue is created in `LEASE_ISSUE_REPO` (turbotenant/main) with the
 `Leasing Team` label, added to board 22, and the link is posted in the thread. The
 issue ends with "Approved by <name> in Slack (link) on <date>". It never gets
-`pending-jeanne-review`, since she has already approved it. Open questions left at
-approval are listed at the end of the issue.
+`pending-jeanne-review`, since she has already approved it. The questions she answered
+are listed at the end of the issue.
 
 While `LEASE_ISSUE_DRY_RUN` is true (the default) nothing is created; the thread says
 what would have been. Test proposals always go to `LEASE_TEST_ISSUE_REPO`
@@ -31,6 +38,29 @@ what would have been. Test proposals always go to `LEASE_TEST_ISSUE_REPO`
 A click, a reaction and a reply together still make one issue: each step is an atomic
 status change on `lease_proposal`. If GitHub fails, the thread says so and the
 proposal stays open, so approving again retries.
+
+## Nothing she posts is missed
+
+On 2026-12-24 Jeanne answered five questions as a channel message and approved six
+seconds later. The bot only read thread replies, so the answers were dropped silently.
+Now (`leases/inbox.py`):
+
+- Every message, edit, file and reaction from an approver in the lease channel, any of
+  its threads, or a DM with the bot is saved in `lease_inbox` before anything else
+  happens, then sent to `LEASE_ALERT_CHANNEL` (a DM to Chip). So are approvals, held
+  approvals and failures. An alert that doesn't send is retried.
+- A sweep every 5 minutes re-reads the channel, its threads (posts up to 90 days old,
+  messages up to 14) and the DMs, in case a Slack event never arrived or a redeploy
+  interrupted something.
+- If the sweep stops working for 20 minutes, `/health` shows `lease_inbox.ok: false`
+  and the hourly GitHub watchdog posts to #chip-ai.
+
+`/admin/lease-inbox` (Admin panel: **Jeanne's Lease Messages**) lists each message, what
+was done with it and when Chip was told. It returns message text, so don't call it through
+`admin.yml` (this repo's Actions logs are public); use `/api/lease-inbox` with
+`X-Jeanne-Key`. `POST /api/lease-proposals/{id}/redraft-preview` with `{"reply": "..."}`
+shows what a reply would do to a draft without posting. Not covered: other channels, and DMs
+the bot isn't in.
 
 ## Making a proposal
 
@@ -84,6 +114,7 @@ a proposal goes out.
 | `LEASE_GITHUB_TOKEN` | yes | Fine-grained token. Fallback for real issues when the app isn't set; used for test issues when it is. Not needed for the dry-run test |
 | `LEASE_APPROVER_IDS` | no | Slack user ids, comma-separated. Test: Chip `U0645F5KJCQ`. Live: Jeanne `U03CM71G34K` |
 | `LEASE_TEST_CHANNEL` | no | Where test posts go. `U0645F5KJCQ` = a DM from the bot to Chip. Replying there needs App Home → Messages Tab on, with "Allow users to send messages" checked (the manifest sets both) |
+| `LEASE_ALERT_CHANNEL` | no | Who hears about every approver message, approval and failure. Default Chip `U0645F5KJCQ` (a DM from the bot) |
 | `LEASE_ISSUE_DRY_RUN` | no | `true` (default) until the live switch, then `false` |
 | `LEASE_SLACK_CHANNEL` | no | Default `C0C7N48M0KE` (#legal-lease-updates) |
 
