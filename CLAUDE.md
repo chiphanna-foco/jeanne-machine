@@ -54,6 +54,10 @@ Each cron ends with an `if: failure()` step that DMs Chip. **That step is not su
 - **Adding a cron?** Add it to `workflow_run.workflows` in `watchdog.yml` (by workflow *name*) and to `STALENESS_HOURS` in `watchdog.py` (by *filename*), threshold = longest legitimate gap + ~1 period. A cron the watchdog doesn't know about is a cron that can die quietly.
 - **Test the alarms for real**: dispatch **Watchdog canary** — it fails on purpose and should yield two DMs (its own notifier, then the watchdog). `watchdog.yml` dispatch also has `test-slack` (delivery only) and `dry-run` (prints, posts nothing). Do this after touching `notify-failure`; an untested alarm is not an alarm.
 
+## Check site changes in a real browser
+
+Before opening a PR that touches `tt-policy-tracker/web`, run the `jeanne-site-check` skill (`.claude/skills/jeanne-site-check`). It runs the site locally, signed in, against a stand-in API, and never touches production. Never add a sign-in bypass to the app for testing.
+
 ## Git flow
 
 - Develop on `claude/add-legislature-bill-tracking-Uq9t2` (current branch). 
