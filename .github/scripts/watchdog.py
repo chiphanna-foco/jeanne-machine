@@ -285,11 +285,10 @@ def collect_lease_inbox(base_url: str, attempts: int = 4, wait_s: int = 45) -> l
             if inbox.get("ok"):
                 return []
             detail = f"last good read: {inbox.get('last_sweep_at') or 'none since the last restart'}"
-            break
         except (OSError, ValueError) as exc:
             detail = f"API health check unreachable ({type(exc).__name__})"
-            if attempt < attempts - 1:
-                time.sleep(wait_s)
+        if attempt < attempts - 1:
+            time.sleep(wait_s)
     return [
         {
             # One alert per day while it stays broken.
