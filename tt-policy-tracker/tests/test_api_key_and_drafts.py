@@ -219,3 +219,77 @@ def test_cap_returns_429(client, store):
     assert r.status_code == 429
     assert "Try again in a minute" in r.json()["error"]
     assert 7 not in rid._drafting
+
+
+# ── POST /api/drafts: store text written elsewhere ──────────────────
+
+ARTICLE = {"policy_item_id": 7, "content_type": "help_article", "title": "T", "body": "## B"}
+H = {"X-Jeanne-Key": KEY}
+
+
+@pytest.fixture
+def written(store, monkeypatch):
+    class Session:
+        commits = 0
+
+        def add(self, draft):
+            draft.id = 55
+            store.drafts.append(draft)
+
+        async def commit(self):
+            self.commits += 1
+
+        async def refresh(self, draft):
+            pass
+
+    session = Session()
+
+    async def fake_session():
+        yield session
+
+    monkeypatch.setattr(rid, "_lock_draft", rid._find_draft)
+    app.dependency_overrides[get_session] = fake_session
+    return session
+
+
+def test_written_draft_is_stored_as_a_draft(client, store, written):
+    r = client.post("/api/drafts", json=ARTICLE, headers=H)
+    assert r.status_code == 201
+    assert r.json()["draft"]["id"] == 55
+    d = store.drafts[0]
+    assert (d.status, d.content_type, d.title, d.body) == ("draft", "help_article", "T", "## B")
+
+
+def test_written_draft_cannot_set_status(client, store, written):
+    r = client.post("/api/drafts", json={**ARTICLE, "status": "published"}, headers=H)
+    assert r.status_code == 422
+    assert store.drafts == [] and written.commits == 0
+
+
+def test_written_draft_needs_key_even_in_warn_mode(client, store, written, monkeypatch):
+    monkeypatch.setenv("JEANNE_API_KEY_MODE", "warn")
+    assert client.post("/api/drafts", json=ARTICLE).status_code == 401
+    assert store.drafts == []
+
+
+def test_written_draft_unknown_item_is_404(client, store, written):
+    assert client.post("/api/drafts", json={**ARTICLE, "policy_item_id": 999}, headers=H).status_code == 404
+
+
+def test_written_draft_replaces_only_when_asked(client, store, written):
+    client.post("/api/drafts", json=ARTICLE, headers=H)
+    changed = {**ARTICLE, "title": "T2"}
+    assert client.post("/api/drafts", json=changed, headers=H).status_code == 409
+    assert store.drafts[0].title == "T"
+    r = client.post("/api/drafts", json={**changed, "replace": True}, headers=H)
+    assert r.status_code == 200 and r.json()["status"] == "replaced"
+    assert len(store.drafts) == 1 and store.drafts[0].title == "T2"
+
+
+@pytest.mark.parametrize("field,value", [("status", "approved"), ("content_type", "blog_post")])
+def test_written_draft_never_overwrites_reviewed_or_other_type(client, store, written, field, value):
+    client.post("/api/drafts", json=ARTICLE, headers=H)
+    setattr(store.drafts[0], field, value)
+    r = client.post("/api/drafts", json={**ARTICLE, "title": "T2", "replace": True}, headers=H)
+    assert r.status_code == 409
+    assert store.drafts[0].title == "T"

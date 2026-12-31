@@ -67,6 +67,9 @@ SCHEMA_MIGRATIONS: list[tuple[str, str]] = [
      "ALTER TABLE lease_proposal ADD COLUMN IF NOT EXISTS held_approval JSON"),
     ("lease_proposal.status_at",
      "ALTER TABLE lease_proposal ADD COLUMN IF NOT EXISTS status_at TIMESTAMPTZ"),
+    # create_all never adds a value to an existing Postgres enum.
+    ("content_type help_article",
+     "ALTER TYPE content_type ADD VALUE IF NOT EXISTS 'help_article'"),
 ]
 
 # Result of the last migration pass, reported by /health and /admin/migrate.

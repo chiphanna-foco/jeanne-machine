@@ -72,6 +72,12 @@ try {
   await check("a draft opens and Approve is sent", async () => {
     await page.goto(`${url}/drafts`);
     await page.getByRole("button", { name: /Sample draft/ }).click();
+    const body = page.locator(".draft-body");
+    await body.getByRole("heading", { name: "Sample heading" }).waitFor();
+    must((await body.locator("ol > li").count()) === 2, "numbered list is not formatted");
+    must((await body.getByRole("cell", { name: "21 days" }).count()) === 1, "table is not formatted");
+    must((await body.getByRole("link", { name: "sample link" }).getAttribute("href")) === "https://example.com/law", "link is not formatted");
+    await page.screenshot({ path: join(shots, "draft-open.png") });
     await page.getByRole("button", { name: "Approve", exact: true }).click();
     await page.getByRole("button", { name: "Mark Published" }).waitFor();
     must(

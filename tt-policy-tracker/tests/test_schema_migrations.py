@@ -40,6 +40,7 @@ def test_all_steps_ok(monkeypatch):
     status = _run(monkeypatch, engine)
     assert status["ok"] is True
     assert any("parse_failures" in sql for sql in engine.log)
+    assert any("ADD VALUE IF NOT EXISTS 'help_article'" in sql for sql in engine.log)
     assert main._migration_status is status
 
 

@@ -24,6 +24,8 @@ Draft endpoints
 ---------------
 POST /api/items/{id}/drafts  start the existing blog drafter in the background
 GET  /api/items/{id}/drafts  poll: draft id + status, or "drafting", or "none"
+POST /api/drafts             store text written elsewhere (help article, blog post)
+                             as a draft for review. Never approves or publishes.
 """
 
 from __future__ import annotations
@@ -31,10 +33,13 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from storage.database import async_session, get_session
@@ -228,3 +233,83 @@ async def get_item_draft(item_id: int, session: AsyncSession = Depends(get_sessi
     if item_id in _last_error:
         return {"status": "failed", "item_id": item_id, "error": _last_error[item_id]}
     return {"status": "none", "item_id": item_id}
+
+
+class WrittenDraft(BaseModel):
+    """A finished draft to store as is. Unknown fields (e.g. status) are refused."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    policy_item_id: int
+    content_type: Literal["blog_post", "help_article"]
+    title: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=1, max_length=100_000)  # Markdown
+    seo_description: str | None = Field(default=None, max_length=500)
+    suggested_tags: list[str] | None = None
+    # Overwrite this item's draft of the same type, if nobody has reviewed it yet.
+    replace: bool = False
+
+
+async def _lock_draft(session: AsyncSession, item_id: int) -> ContentDraft | None:
+    # Row lock, so a replace cannot overwrite a draft being approved right now.
+    result = await session.execute(
+        select(ContentDraft).where(ContentDraft.policy_item_id == item_id).with_for_update()
+    )
+    return result.scalars().first()
+
+
+@router.post("/api/drafts")
+async def store_written_draft(
+    payload: WrittenDraft,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    """Put a written draft on /drafts. 201 created, 200 replaced, 409 if the item has one."""
+    # Checked here too: JEANNE_API_KEY_MODE=warn lets keyless requests past the middleware.
+    expected = _configured_key()
+    if not expected or not _key_matches(request.headers.get(API_KEY_HEADER), expected):
+        return JSONResponse(status_code=401, content={"error": "missing or invalid API key"})
+
+    item_id = payload.policy_item_id
+    if await _get_item(session, item_id) is None:
+        return JSONResponse(status_code=404, content={"error": "item not found"})
+    if item_id in _drafting:
+        return JSONResponse(
+            status_code=409, content={"error": "a blog draft is being written for this item"}
+        )
+
+    draft = await _lock_draft(session, item_id)
+    created = draft is None
+    if draft is None:
+        draft = ContentDraft(
+            policy_item_id=item_id, content_type=payload.content_type, status="draft"
+        )
+        session.add(draft)
+    else:
+        if not payload.replace:
+            error = "this item already has a draft; send replace=true to overwrite it"
+        elif draft.content_type != payload.content_type:
+            error = f"this item's draft is a {draft.content_type}; only one draft per item is allowed"
+        elif draft.status != "draft":
+            error = f"this item's draft is already {draft.status}; it was not changed"
+        else:
+            error = None
+        if error:
+            return JSONResponse(
+                status_code=409, content={"error": error, "draft": _draft_dict(draft)}
+            )
+
+    draft.title = payload.title
+    draft.body = payload.body
+    draft.seo_description = payload.seo_description
+    draft.suggested_tags = payload.suggested_tags
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        return JSONResponse(status_code=409, content={"error": "this item already has a draft"})
+    await session.refresh(draft)
+    return JSONResponse(
+        status_code=201 if created else 200,
+        content={"status": "created" if created else "replaced", "draft": _draft_dict(draft)},
+    )
