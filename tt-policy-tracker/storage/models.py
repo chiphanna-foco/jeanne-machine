@@ -199,7 +199,7 @@ class LawSnapshot(Base):
 
 
 class ContentDraft(Base):
-    """AI-generated draft blog post or social content from a high-impact PolicyItem."""
+    """Draft blog post, help article or social content about a PolicyItem. Never published from here."""
 
     __tablename__ = "content_draft"
 
@@ -208,7 +208,8 @@ class ContentDraft(Base):
         ForeignKey("policy_item.id"), nullable=False, unique=True
     )
     content_type: Mapped[str] = mapped_column(
-        Enum("blog_post", "social_post", "newsletter_blurb", name="content_type"), nullable=False
+        Enum("blog_post", "social_post", "newsletter_blurb", "help_article", name="content_type"),
+        nullable=False,
     )
     title: Mapped[str] = mapped_column(Text, nullable=False)
     body: Mapped[str] = mapped_column(Text, nullable=False)

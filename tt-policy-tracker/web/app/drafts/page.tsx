@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AdminControls } from "../components/AdminControls";
 import { Header } from "../components/Header";
+import { Markdown } from "../components/Markdown";
 import { Nav } from "../components/Nav";
 
 interface ContentDraft {
@@ -28,6 +29,7 @@ const TYPE_LABELS: Record<string, string> = {
   blog_post: "Blog Post",
   social_post: "Social Post",
   newsletter_blurb: "Newsletter",
+  help_article: "Help Article",
 };
 
 export default function DraftsPage() {
@@ -293,6 +295,24 @@ function DraftDetail({
   onStatus: (id: number, status: string) => void;
 }) {
   const statusStyle = STATUS[draft.status] || STATUS.draft;
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Copies formatted text, so headings, links and tables survive a paste into
+  // Intercom or WordPress. Plain-text editors get the Markdown.
+  const copyBody = async () => {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html": new Blob([bodyRef.current?.innerHTML ?? ""], { type: "text/html" }),
+          "text/plain": new Blob([draft.body], { type: "text/plain" }),
+        }),
+      ]);
+    } catch {
+      await navigator.clipboard?.writeText(draft.body);
+    }
+    setCopied(true);
+  };
 
   return (
     <div
@@ -394,12 +414,14 @@ function DraftDetail({
               Mark Published
             </ActionButton>
           )}
-          <ActionButton outline onClick={() => navigator.clipboard?.writeText(draft.body)}>
-            Copy Body
+          <ActionButton outline onClick={copyBody}>
+            {copied ? "Copied" : "Copy Body"}
           </ActionButton>
         </div>
 
         <div
+          ref={bodyRef}
+          className="draft-body"
           style={{
             background: "#fafbfc",
             border: "1px solid var(--color-border)",
@@ -408,10 +430,9 @@ function DraftDetail({
             fontSize: 14,
             lineHeight: 1.75,
             color: "var(--color-text)",
-            whiteSpace: "pre-wrap",
           }}
         >
-          {draft.body}
+          <Markdown text={draft.body} />
         </div>
 
         {draft.suggested_tags && draft.suggested_tags.length > 0 && (
